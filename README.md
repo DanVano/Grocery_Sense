@@ -134,3 +134,18 @@ One limitation left on purpose for a later version: a shipped mobile app can't s
 Azure key, because anyone can pull it out of the app and run up the bill. Before any public release,
 OCR has to run through a small backend I control (app → my endpoint → Azure) with per-user rate
 limiting. It's fine while I'm developing against my own key.
+
+## Flyer data
+
+The flyer provider talks to unofficial Flipp endpoints. There is no API key, no contract, and no
+agreement of any kind behind it. Flipp can change or block those endpoints at any time without
+notice, and this project is not affiliated with, endorsed by, or connected to Flipp in any way. When
+the feed breaks, the app says so and you fall back to importing a flyer photo by hand.
+
+This is fine for personal and friends-and-family use, which is all this currently is. A terms-of-service
+review is a hard gate before any store listing or public distribution. Don't ship this to an app store
+without doing that first.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
