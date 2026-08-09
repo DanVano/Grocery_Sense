@@ -2,7 +2,6 @@
 using GrocerySense.Core.Abstractions;
 using GrocerySense.Data;
 using GrocerySense.Data.Repositories;
-using Xunit;
 
 namespace GrocerySense.Tests;
 
@@ -10,37 +9,31 @@ public sealed class FlyerSyncServiceTests : FlyerSyncTestBase
 {
     private sealed class StubProvider : IFlyerProvider
     {
-        public Task<IReadOnlyList<Dictionary<string, object?>>> FetchFlyersForStoreAsync(
+        public Task<IReadOnlyList<ProviderDeal>> FetchFlyersForStoreAsync(
             string storeName, string postalCode, CancellationToken ct = default)
-            => Task.FromResult<IReadOnlyList<Dictionary<string, object?>>>(Array.Empty<Dictionary<string, object?>>());
+            => Task.FromResult<IReadOnlyList<ProviderDeal>>(Array.Empty<ProviderDeal>());
     }
 
     private void WriteMeta(DateTimeOffset dt) => File.WriteAllText(_metaPath, dt.ToString("o"));
 
-    // ---------------- NeedsSync throttle ----------------
+    // ---------------- freshness gate (the un-forced RunSync path) ----------------
 
-    [Fact]
-    public void NeedsSync_true_when_no_meta() => Assert.True(Build(new StubProvider()).NeedsSync());
-
-    [Fact]
-    public void NeedsSync_false_when_meta_recent()
+    // No meta, a success older than the 3.5-day interval, and an unreadable meta all mean "due" — only a
+    // recent COMMITTED success throttles (RunSync_skips_too_soon_when_recently_synced pins that half).
+    [Theory]
+    [InlineData(null)]        // no meta at all
+    [InlineData("stale")]     // success older than the interval
+    [InlineData("{not json")] // unreadable
+    public async Task RunSync_is_due_when_meta_is_missing_stale_or_unreadable(string? meta)
     {
-        WriteMeta(DateTimeOffset.UtcNow);
-        Assert.False(Build(new StubProvider()).NeedsSync());
-    }
+        if (meta == "stale") WriteMeta(DateTimeOffset.UtcNow.AddDays(-5));
+        else if (meta is not null) File.WriteAllText(_metaPath, meta);
+        using (var conn = _factory.Open()) StoresRepo.CreateStore(conn, "Mart");
 
-    [Fact]
-    public void NeedsSync_true_when_meta_older_than_interval()
-    {
-        WriteMeta(DateTimeOffset.UtcNow.AddDays(-5)); // interval is 3.5 days
-        Assert.True(Build(new StubProvider()).NeedsSync());
-    }
+        var result = await Build(new StubProvider()).RunSyncAsync(force: false);
 
-    [Fact]
-    public void NeedsSync_true_when_meta_malformed()
-    {
-        File.WriteAllText(_metaPath, "{not json");
-        Assert.True(Build(new StubProvider()).NeedsSync());
+        Assert.True(result.Ran);
+        Assert.Null(result.SkippedReason);
     }
 
     // ---------------- RunSync skip paths ----------------
@@ -89,7 +82,7 @@ public sealed class FlyerSyncServiceTests : FlyerSyncTestBase
         {
             "Store A" => throw new InvalidOperationException("network down"),
             "Store B" => new[] { Deal("Apples", 2.50), Deal("Milk 2L", 4.99) },
-            _ => Array.Empty<Dictionary<string, object?>>(),
+            _ => Array.Empty<ProviderDeal>(),
         });
 
         var result = await Build(provider).RunSyncAsync(force: true);
@@ -118,10 +111,7 @@ public sealed class FlyerSyncServiceTests : FlyerSyncTestBase
         var normalized = new IngredientMappingService(_factory).MapToItem("Apples Apples").NormalizedInput;
         ItemAliasesRepo.UpsertAlias(conn, normalized, item, 1.0);
 
-        var provider = new FuncProvider(_ => new[]
-        {
-            new Dictionary<string, object?> { ["title"] = "Apples", ["price_text"] = "2/$5.00" },
-        });
+        var provider = new FuncProvider(_ => new[] { new ProviderDeal("Apples", PriceText: "2/$5.00") });
 
         var result = await Build(provider).RunSyncAsync(force: true);
 
@@ -152,6 +142,31 @@ public sealed class FlyerSyncServiceTests : FlyerSyncTestBase
         var quote = quotes[(item, store)];
         Assert.Equal("flyer", quote.Source);
         Assert.Equal(2.50, quote.UnitPrice);
+    }
+
+    // IsoOr fallback: malformed provider dates must fall back to today/today+7. A leaked "junk" date
+    // fails the string compare in every valid_from/valid_to gate and silently hides the whole batch —
+    // so the assertion that matters is the deal still surfacing as an ACTIVE flyer price.
+    [Fact]
+    public async Task RunSync_malformed_provider_dates_fall_back_and_the_deal_stays_active()
+    {
+        using var conn = _factory.Open();
+        var store = StoresRepo.CreateStore(conn, "Mart").Id;
+        var item = ItemsRepo.CreateItem(conn, "Apples").Id;
+        var normalized = new IngredientMappingService(_factory).MapToItem("Apples Apples").NormalizedInput;
+        ItemAliasesRepo.UpsertAlias(conn, normalized, item, 1.0);
+
+        var provider = new FuncProvider(_ => new[]
+        {
+            new ProviderDeal("Apples", PriceText: "$2.50", UnitPrice: 2.50, Unit: "each",
+                ValidFrom: "junk", ValidTo: "junk"),
+        });
+
+        var result = await Build(provider).RunSyncAsync(force: true);
+
+        Assert.Equal(1, result.DealsInserted);
+        var quotes = PricesRepo.GetActiveFlyerPricesBatch(conn, new[] { item }, new[] { store });
+        Assert.Equal(2.50, quotes[(item, store)].UnitPrice); // visible today => the dates fell back
     }
 
     [Fact]

@@ -1,7 +1,7 @@
 using GrocerySense.Core;
 using GrocerySense.Data.Repositories;
 using GrocerySense.Domain;
-using Xunit;
+using static GrocerySense.Tests.TestSeed;
 
 namespace GrocerySense.Tests;
 
@@ -195,6 +195,27 @@ public sealed class ShoppingListServiceTests
         Assert.Contains("not price-tracked", row.Notes);
     }
 
+    // A deal whose ItemId went stale (item deleted/merged after flyer sync) must land as an unmapped row:
+    // flyer title as display name, item link dropped (FK safety), "not price-tracked" disclosed — no throw.
+    [Fact]
+    public void AddDealToList_stale_item_id_lands_unmapped_and_disclosed()
+    {
+        using var db = new TempDb();
+        var svc = new ShoppingListService(db.Factory, new IngredientMappingService(db.Factory));
+        var store = StoresRepo.CreateStore(db.Conn, "Loblaws").Id;
+        var deal = MakeDeal(store, title: "MILK 2L", priceText: "2/$5", itemId: 999999); // no such item
+
+        var rowId = svc.AddDealToList(deal);
+
+        var row = Assert.Single(svc.GetActiveItems());
+        Assert.Equal(rowId, row.Id);
+        Assert.Equal("MILK 2L", row.DisplayName); // flyer title, not a canonical name
+        Assert.Null(row.ItemId);                  // stale link dropped, never inserted dangling
+        Assert.Equal(store, row.PlannedStoreId);
+        Assert.Contains("From deal: 2/$5", row.Notes);
+        Assert.Contains("not price-tracked", row.Notes);
+    }
+
     [Fact]
     public void AddAlertToList_carries_suggested_quantity_and_note()
     {
@@ -231,11 +252,7 @@ public sealed class ShoppingListServiceTests
     }
 
     private static FlyerDeal MakeDeal(int storeId, string title, string priceText, int? itemId) =>
-        new(Id: 0, FlyerId: 0, AssetId: null, StoreId: storeId, PageIndex: null,
-            Title: title, Description: null, PriceText: priceText,
-            DealQty: null, DealTotal: null, UnitPrice: null, Unit: null,
-            NormUnitPrice: null, NormUnit: null, NormNote: null,
-            ItemId: itemId, MappingConfidence: null, Confidence: null, CreatedAt: null);
+        Deal(0, storeId, title, itemId: itemId, priceText: priceText, unit: null);
 
     private static PriceDropAlert MakeAlert(int itemId, string itemName, int storeId, double? suggestedQty, string? note) =>
         new(ItemId: itemId, ItemName: itemName, StoreId: storeId, StoreName: "Loblaws",

@@ -39,15 +39,14 @@ public sealed class FlyerIngestService
     private readonly DealEnricher _enricher;
 
     public FlyerIngestService(IFlyerLayoutClient layout, OcrGate gate, FlyerMutationGate flyerGate,
-        SqliteConnectionFactory factory, IngredientMappingService mapper, UnitNormalizationService unitNorm,
-        MultiBuyDealService multibuy)
+        SqliteConnectionFactory factory, IngredientMappingService mapper, DealEnricher enricher)
     {
         _layout = layout;
         _gate = gate;
         _flyerGate = flyerGate;
         _factory = factory;
         _mapper = mapper;
-        _enricher = new DealEnricher(mapper, unitNorm, multibuy);
+        _enricher = enricher;
     }
 
     public async Task<FlyerIngestResult> IngestAssetsAsync(int? storeId, string? validFrom, string? validTo,
@@ -175,7 +174,9 @@ public sealed class FlyerIngestService
     internal sealed record ExtractedDeal(int? PageIndex, string Title, string Description, string PriceText, double? Confidence);
 
     // Walks each page's lines; a line with a price-like token is a deal anchor, the 1-2 prior lines its title/desc.
-    internal IReadOnlyList<ExtractedDeal> ExtractDealsFromLayout(Dictionary<string, object?> analyzeResult)
+    // Static: pure parsing over the layout payload, no instance state — so tests can call it without
+    // standing up a service and a DB.
+    internal static IReadOnlyList<ExtractedDeal> ExtractDealsFromLayout(Dictionary<string, object?> analyzeResult)
     {
         var outv = new List<ExtractedDeal>();
         var pages = AsList(analyzeResult.GetValueOrDefault("pages"));
@@ -247,28 +248,12 @@ public sealed class FlyerIngestService
         new(@"\b\d+\.\d{2}\b"),                                             // 3.99 (no $)
     ];
 
-    // Strict money: a $-prefixed amount, or a bare decimal (optional trailing /unit). Rejects OCR letter-O
-    // prefixes ("O.99"), EU decimals ("1,25"), and multi-amount strings ("Was $4.99 Now $2.99"). Ported from
-    // _safe_float_money — the "never fabricate a price" guard (CLAUDE: fail loud, never fake).
-    internal static double? SafeFloatMoney(string? s)
-    {
-        if (string.IsNullOrWhiteSpace(s)) return null;
-        var m = StrictMoney.Match(s.Trim());
-        if (!m.Success) return null;
-        var raw = m.Groups["dollar"].Success ? m.Groups["dollar"].Value : m.Groups["bare"].Value;
-        return double.TryParse(raw, System.Globalization.NumberStyles.Float,
-            System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : null;
-    }
-
-    private static readonly Regex StrictMoney = new(
-        @"^\s*(?:\$\s*(?<dollar>\d+(?:\.\d{1,2})?)|(?<bare>\d+(?:\.\d{1,2})?)(?:\s*/.*)?)\s*$");
-
     private static string GuessAssetType(string path) =>
         Path.GetExtension(path).TrimStart('.').ToLowerInvariant() == "pdf" ? "pdf" : "image";
 
     // ---------------- helpers (sha, money cast) — JSON navigation is shared via RawJson ----------------
 
-    private static string Sha256(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+    private static string Sha256(byte[] data) => Convert.ToHexStringLower(SHA256.HashData(data));
 
     private static string Trunc(string s, int max) => s.Length <= max ? s : s[..max];
 }

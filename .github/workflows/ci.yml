@@ -11,9 +11,13 @@
 # turns into a hard failure.
 name: CI
 
+# Runs on EVERY branch on purpose. The old filter was [main, 'hardening/**', 'feat/**'] and no branch
+# this repo has ever used matched it — not `refactor/ponytail-audit`, not `V3_Mobile_Development`,
+# not `v0.8_Refactor_Features`, which pushed 46 commits without a single CI run. A trigger list that
+# encodes a naming convention nobody follows is worse than no filter: it reads as covered when it
+# isn't. If the runner minutes ever matter, narrow it by path, not by branch name.
 on:
   push:
-    branches: [main, 'hardening/**', 'feat/**']
   pull_request:
 
 permissions:

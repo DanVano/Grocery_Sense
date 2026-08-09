@@ -1,7 +1,8 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
+using GrocerySense.Core.Abstractions;
 using GrocerySense.Integrations;
-using Xunit;
 
 namespace GrocerySense.Tests;
 
@@ -58,16 +59,16 @@ public sealed class FlippClientTests
 
         Assert.Equal(2, deals.Count); // blank-name item dropped
         var apples = deals[0];
-        Assert.Equal("Gala Apples", apples["title"]);
-        Assert.Equal("2/$5", apples["price_text"]);          // promo phrase wins over the plain price
-        Assert.Equal(1.99, (double)apples["unit_price"]!, 4); // string price parsed
-        Assert.Equal("Product of Canada", apples["description"]);
-        Assert.Equal("2026-07-09", apples["valid_from"]);     // flyer window, date-only
-        Assert.Equal("2026-07-16", apples["valid_to"]);
-        Assert.Equal(3.0, (double)apples["page_index"]!, 4);
+        Assert.Equal("Gala Apples", apples.Title);
+        Assert.Equal("2/$5", apples.PriceText);            // promo phrase wins over the plain price
+        Assert.Equal(1.99, apples.UnitPrice!.Value, 4);     // string price parsed
+        Assert.Equal("Product of Canada", apples.Description);
+        Assert.Equal("2026-07-09", apples.ValidFrom);      // flyer window, date-only
+        Assert.Equal("2026-07-16", apples.ValidTo);
+        Assert.Equal(3, apples.PageIndex);
 
         var chicken = deals[1];
-        Assert.Equal("$8.99", chicken["price_text"]); // no promo phrase -> plain price text
+        Assert.Equal("$8.99", chicken.PriceText); // no promo phrase -> plain price text
 
         // Only flyer 101 (No Frills) was fetched; Walmart's 202 was filtered out.
         Assert.Equal(2, handler.Urls.Count);
@@ -103,6 +104,67 @@ public sealed class FlippClientTests
     {
         var (client, _) = Build(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
         await Assert.ThrowsAsync<HttpRequestException>(() => client.FetchFlyersForStoreAsync("No Frills", "M5V"));
+    }
+
+    // 429/403 must surface as the typed throttle exception (not plain HttpRequestException) so
+    // FlyerSyncService can persist retry_not_before and abort the remaining stores.
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task Throttle_status_throws_typed_exception_with_null_retry_after_when_header_absent(
+        HttpStatusCode status)
+    {
+        var (client, _) = Build(_ => new HttpResponseMessage(status));
+
+        var ex = await Assert.ThrowsAsync<FlyerProviderThrottledException>(
+            () => client.FetchFlyersForStoreAsync("No Frills", "M5V"));
+
+        Assert.Null(ex.RetryAfter);
+    }
+
+    [Fact]
+    public async Task Retry_after_delta_header_is_surfaced()
+    {
+        var (client, _) = Build(_ => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Headers = { RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(90)) },
+        });
+
+        var ex = await Assert.ThrowsAsync<FlyerProviderThrottledException>(
+            () => client.FetchFlyersForStoreAsync("No Frills", "M5V"));
+
+        Assert.Equal(TimeSpan.FromSeconds(90), ex.RetryAfter);
+    }
+
+    [Fact]
+    public async Task Retry_after_date_header_is_converted_to_delay()
+    {
+        var (client, _) = Build(_ => new HttpResponseMessage(HttpStatusCode.Forbidden)
+        {
+            Headers = { RetryAfter = new RetryConditionHeaderValue(DateTimeOffset.UtcNow.AddMinutes(5)) },
+        });
+
+        var ex = await Assert.ThrowsAsync<FlyerProviderThrottledException>(
+            () => client.FetchFlyersForStoreAsync("No Frills", "M5V"));
+
+        Assert.NotNull(ex.RetryAfter);
+        Assert.InRange(ex.RetryAfter!.Value, TimeSpan.FromMinutes(4), TimeSpan.FromMinutes(5));
+    }
+
+    [Fact]
+    public async Task Item_level_validity_dates_override_flyer_window()
+    {
+        const string items =
+            """
+            [{"name":"Ribeye Steak","current_price":9.99,"valid_from":"2026-07-11T00:00:00-04:00","valid_to":"2026-07-12T00:00:00-04:00"}]
+            """;
+        var (client, _) = Build(req =>
+            req.RequestUri!.AbsolutePath.EndsWith("/flyer_items") ? Json(items) : Json(FlyersJson));
+
+        var deal = Assert.Single(await client.FetchFlyersForStoreAsync("No Frills", "M5V"));
+
+        Assert.Equal("2026-07-11", deal.ValidFrom); // item's own window wins over the flyer's 07-09..07-16
+        Assert.Equal("2026-07-12", deal.ValidTo);
     }
 
     [Fact]

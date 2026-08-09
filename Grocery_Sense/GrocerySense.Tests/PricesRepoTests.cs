@@ -1,14 +1,12 @@
 using GrocerySense.Data;
 using GrocerySense.Data.Repositories;
 using Microsoft.Data.Sqlite;
-using Xunit;
 using static GrocerySense.Tests.TestSeed;
 
 namespace GrocerySense.Tests;
 
 public sealed class PricesRepoTests
 {
-    private static string Today => DateTime.UtcNow.ToString("yyyy-MM-dd");
 
     private static (int item, int store) Seed(TempDb db, string item = "Milk", string store = "Loblaws")
         => (ItemsRepo.CreateItem(db.Conn, item).Id, StoresRepo.CreateStore(db.Conn, store).Id);
@@ -173,11 +171,8 @@ public sealed class PricesRepoTests
 
     private static void MakeDeal(TempDb db, int flyerId, int store, int? item, decimal? unitPrice,
         decimal? normUnitPrice = null, string? normUnit = null)
-        => FlyersRepo.AddDeals(db.Conn, new[] { new GrocerySense.Domain.FlyerDeal(
-            Id: 0, FlyerId: flyerId, AssetId: null, StoreId: store, PageIndex: null,
-            Title: "t", Description: null, PriceText: null, DealQty: null, DealTotal: null,
-            UnitPrice: unitPrice, Unit: "each", NormUnitPrice: normUnitPrice, NormUnit: normUnit,
-            NormNote: null, ItemId: item, MappingConfidence: null, Confidence: null, CreatedAt: null) });
+        => FlyersRepo.AddDeals(db.Conn, new[] { Deal(flyerId, store, unitPrice: unitPrice, itemId: item,
+            normUnitPrice: normUnitPrice, normUnit: normUnit) });
 
     [Fact]
     public void ActiveFlyerPricesBatch_returns_min_active_deal_and_skips_inactive_expired_unmapped()
@@ -225,6 +220,25 @@ public sealed class PricesRepoTests
         MakeDeal(db, batch, store, item, 0m); // "FREE"/parse-failure rows must not become a $0 quote
 
         Assert.Empty(PricesRepo.GetActiveFlyerPricesBatch(db.Conn, new[] { item }, new[] { store }));
+    }
+
+    // The DESC+LIMIT+Reverse contract: limit picks the most-recent N, but the caller-facing order stays
+    // ASC (same as the no-limit path). Distinct dates + prices so a dropped Reverse() fails, not passes.
+    [Fact]
+    public void GetPricesForItem_with_limit_returns_most_recent_N_in_ascending_order()
+    {
+        using var db = new TempDb();
+        var (item, store) = Seed(db);
+        PricesRepo.AddPricePoint(db.Conn, item, store, 1.00, "each", source: "receipt", date: DaysAgo(10));
+        PricesRepo.AddPricePoint(db.Conn, item, store, 2.00, "each", source: "receipt", date: DaysAgo(8));
+        PricesRepo.AddPricePoint(db.Conn, item, store, 3.00, "each", source: "receipt", date: DaysAgo(4));
+        PricesRepo.AddPricePoint(db.Conn, item, store, 4.00, "each", source: "receipt", date: DaysAgo(2));
+
+        var rows = PricesRepo.GetPricesForItem(db.Conn, item, limit: 2);
+
+        // The two NEWEST points (d-4, d-2) survive the limit — and come back oldest-first.
+        Assert.Equal(new[] { DaysAgo(4), DaysAgo(2) }, rows.Select(p => p.Date).ToArray());
+        Assert.Equal(new[] { 3.00, 4.00 }, rows.Select(p => p.UnitPrice).ToArray());
     }
 
     [Fact]

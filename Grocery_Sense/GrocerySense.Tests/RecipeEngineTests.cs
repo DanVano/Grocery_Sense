@@ -1,28 +1,17 @@
 using GrocerySense.Core;
-using Xunit;
 
 namespace GrocerySense.Tests;
 
 // Port of tests/planning/test_recipe_engine.py + the catalog-integrity half of test_recipes_catalog.py.
 // Dropped as Python-only quirks (noted): the str()-coercion of non-string ingredients (C# is typed), and
 // the module-singleton delegation tests (C# injects an engine instance — no global).
-public sealed class RecipeEngineTests : IDisposable
+public sealed class RecipeEngineTests : TempDirTestBase
 {
-    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"gs_recipes_{Guid.NewGuid():N}");
-    public RecipeEngineTests() => Directory.CreateDirectory(_dir);
-    public void Dispose() { try { Directory.Delete(_dir, true); } catch { /* temp */ } }
 
-    private static readonly string SampleFixture =
-        Path.Combine(AppContext.BaseDirectory, "Fixtures", "recipes_sample.json");
+    
+    private RecipeEngine Sample() => new(Fixtures.RecipesSamplePath);
 
-    private RecipeEngine Sample() => new(SampleFixture);
-
-    private string WriteJson(string content)
-    {
-        var path = Path.Combine(_dir, $"{Guid.NewGuid():N}.json");
-        File.WriteAllText(path, content);
-        return path;
-    }
+    private string WriteJson(string content) => WriteFile(content, ".json");
 
     // ---- normalization on load ----
 
@@ -61,15 +50,14 @@ public sealed class RecipeEngineTests : IDisposable
     }
 
     [Fact]
-    public void Cache_reloads_when_file_mtime_changes()
+    public void Catalog_is_cached_until_forceReload()
     {
         var path = WriteJson("""[{"name":"A","ingredients":["x"]}]""");
         var eng = new RecipeEngine(path);
         Assert.Single(eng.LoadAllRecipes());
 
         File.WriteAllText(path, """[{"name":"A"},{"name":"B","ingredients":["y"]}]""");
-        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
-        Assert.Equal(2, eng.LoadAllRecipes().Count);
+        Assert.Single(eng.LoadAllRecipes()); // cached — the catalog is immutable for the process
         Assert.Equal(2, eng.LoadAllRecipes(forceReload: true).Count);
     }
 
@@ -141,6 +129,21 @@ public sealed class RecipeEngineTests : IDisposable
             new MealProfile { Allergies = ["peanuts"] }).Select(r => r.Name).ToHashSet();
         Assert.DoesNotContain("Peanut Sauce Bowl", names);   // "peanuts" -> "peanut" token blocks "peanut butter"
         Assert.Contains("Coconut Rice", names);              // token match must NOT let "peanut" leak into "coconut"
+    }
+
+    // Safety: a multi-word allergy is a whole-phrase match (ProfileFilter.WholeWord) — "sesame oil" must
+    // block the recipe containing it, but NOT recipes with only "sesame" or only "oil" (an over-broad
+    // token match would wrongly ban half the catalog; an under-match would let the allergen through).
+    [Fact]
+    public void Multi_word_allergy_blocks_only_the_whole_phrase()
+    {
+        var eng = new RecipeEngine(WriteJson(
+            """[{"id":1,"name":"Sesame Oil Noodles","ingredients":["sesame oil","rice"]},{"id":2,"name":"Sesame Seed Salad","ingredients":["sesame seeds","rice"]},{"id":3,"name":"Olive Oil Pasta","ingredients":["olive oil","rice"]}]"""));
+        var names = eng.FilterByIngredientsAndProfile(new[] { "rice" },
+            new MealProfile { Allergies = ["sesame oil"] }).Select(r => r.Name).ToHashSet();
+        Assert.DoesNotContain("Sesame Oil Noodles", names);
+        Assert.Contains("Sesame Seed Salad", names);
+        Assert.Contains("Olive Oil Pasta", names);
     }
 
     [Fact]

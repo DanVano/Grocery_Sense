@@ -491,5 +491,16 @@ $RECYCLE.BIN/
 *.keystore
 *.jks
 
-# Markdown docs (local notes, not tracked)
+# Markdown docs — planning/tracker notes stay local, they are not part of the shipped repo.
+# The exceptions below are the docs a stranger cloning this repo actually needs.
 *.md
+!README.md
+!Grocery_Sense/CLAUDE.md
+!Grocery_Sense/docs/**/*.md
+
+# Brainstorm/grill transcripts — whole directory, any file type. The *.md rule above already
+# covered the notes themselves; this catches sketches, screenshots and exports dropped alongside them.
+brainstorms/
+
+# Retired Python original — kept on disk as a local port reference only.
+/reference-python/

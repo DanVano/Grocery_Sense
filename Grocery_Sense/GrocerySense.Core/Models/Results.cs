@@ -100,8 +100,10 @@ public sealed record ShopModeGroup(
     double SubtotalEstimated, int UnpricedCount);
 
 // A cheaper same-category alternative at the row's planned store (ShoppingInsightsService swaps).
+// SwapToItemId (V3): carries the target item so Shop Mode can APPLY the swap in place, not just show it.
 public sealed record SwapSuggestion(
-    int RowId, string ForName, string SwapToName, double SwapPrice, double CurrentPrice, double SavePct);
+    int RowId, string ForName, string SwapToName, double SwapPrice, double CurrentPrice, double SavePct,
+    int SwapToItemId = 0);
 
 // CoverageNote is the disclosed degrade when too few list items carry a category to suggest honestly.
 public sealed record SwapResult(IReadOnlyList<SwapSuggestion> Suggestions, string? CoverageNote);
@@ -176,6 +178,13 @@ public sealed record MealProfile
     public IReadOnlyList<string> PreferMeats { get; init; } = [];
     public IReadOnlyList<string> AvoidMeats { get; init; } = [];
     public IReadOnlyList<string> FavoriteTags { get; init; } = [];
+    // V3 Smart Week (grill Q4/Q10): magnitudes for PreferMeats (config PreferredProteinWeights — collected
+    // since v2, previously collapsed to a boolean), the soft protein-per-serving goal (null = off), and the
+    // whole-food-forward preference. All soft: they rank, never exclude.
+    public IReadOnlyDictionary<string, double> PreferMeatWeights { get; init; } =
+        new Dictionary<string, double>();
+    public double? ProteinPerServingGoal { get; init; }
+    public bool PreferWholeFoodForward { get; init; }
 }
 
 // A scored meal suggestion (port of meal_suggestion_service.SuggestedMeal). Scores are the components that
@@ -215,6 +224,16 @@ public sealed record TripReconciliation(
     int MatchedPlanned, int UnplannedCount, decimal UnplannedTotal,
     IReadOnlyList<TripLineFlag> Flags, IReadOnlyList<string> PlannedNotBought, string? DataNote);
 
+// V3 trip close-out result: the ledger row id, the realized saving (null = no line qualified,
+// rendered "unavailable" never $0), coverage counts, and the reconciliation shown alongside.
+public sealed record TripCloseResult(
+    int TripId, decimal? RealizedSaving, int QualifyingLines, int MappedLines,
+    TripReconciliation Reconciliation);
+
+// Monthly realized-savings summary for the Home/Budget card. Total null = no trip this month had
+// computable savings; a NEGATIVE total reads "spent more than usual", never "saved -$X".
+public sealed record MonthlySavings(string Month, decimal? Total, int TripsWithSavings, int TripCount);
+
 // A weekly plan constrained to an ESTIMATED spending cap (WeeklyPlannerService.BuildWeeklyPlanUnderBudget).
 // Selection is count-first (most meals), then best-effort score swaps. SkippedNoEstimate covers both
 // unpriced recipes and partial estimates below MinKnownRatioForBudget (they'd understate cost);
@@ -227,29 +246,55 @@ public sealed record BudgetedWeeklyPlan(WeeklyPlan Plan, double BudgetCap, doubl
 // that are on sale this week": DealScore > 0.2, i.e. >20% of ingredients have a live priced deal.
 public sealed record PickableRecipe(string Name, bool OnSaleThisWeek);
 
+// V3 Smart Week build result: the capped pick + swap alternatives + the exact quantity-aware plan
+// estimate. Skipped counts are DISCLOSED (low coverage = budget-ineligible under the 0.7 bar; over
+// budget = the cap, not the meal count, rejected them).
+public sealed record SmartWeekBuild(
+    IReadOnlyList<SuggestedMeal> Suggestions, IReadOnlyList<SuggestedMeal> Alternatives,
+    PlanCostEstimate Estimate, int SkippedOverBudget, int SkippedLowCoverage);
+
 // One overdue staple on the restock draft (StapleRestockService). No quantity suggestion on purpose:
 // receipt quantities carry units (kg/L/each) that can't be honestly mapped onto a new list row.
 public sealed record RestockSuggestion(int ItemId, string Name, int DaysSinceLast, int IntervalDays);
 
-// Household config — ports of config_store.py dataclasses.
-public record HouseholdMember(int Id, string Name, string Role,
-    // Polymorphic profile — converted with Utf8JsonReader/Writer (no reflection) so UserConfig source-gen is AOT-safe.
-    [property: JsonConverter(typeof(ProfileDictionaryConverter))] Dictionary<string, object?> Profile);
+// Household config — ports of config_store.py dataclasses. Members are identity + role only; preferences
+// are household-wide (see HouseholdPreferences below).
+public record HouseholdMember(int Id, string Name, string Role);
 // NextMemberId is the highest member id ever issued (monotonic). New members take NextMemberId+1 so a deleted
 // member's id is never reused — reuse would re-attribute the old member's picks/history to the new one. Older
 // configs lack the field and deserialize to 0; EnsureHousehold repairs it to at least the current max id.
 public record Household(int PrimaryMemberId, int ActiveMemberId, IReadOnlyList<HouseholdMember> Members,
     int NextMemberId = 0);
+
+// The household's ONE shared preference set. v2 decided members are names-only (brainstorm 2026-07-02 Q5);
+// per-member profiles stay a v3 idea, and the v3 shape is overrides-on-a-baseline anyway, so nothing is
+// lost by typing this now. Lists hold lowercase trimmed tokens — ConfigStore.Normalize enforces that,
+// because user_config.json is hand-editable. Weights above 1.0 mark a preferred protein.
+public record HouseholdPreferences(
+    List<string> Allergies,
+    List<string> HardExcludes,
+    List<string> SoftExcludes,
+    List<string> ExcludedProteins,
+    List<string> FavoriteCuisines,
+    Dictionary<string, double> PreferredProteinWeights)
+{
+    public static HouseholdPreferences Empty() => new([], [], [], [], [], []);
+}
+
 public record UserConfig(
     int ProfileVersion,
     string PostalCode,
-    string City,
     double? MonthlyBudget,
     Household Household,
+    HouseholdPreferences? Preferences = null,
     // BasketOptimizer settings (single-profile). Defaults are the redesign's tuning starting points.
     int MaxStores = 3,
     double MinItemSavingPct = 0.10,
     double MinStoreSaving = 5.0,
     // Editable CAD food-inflation rate table {year-string -> annual %}. null on older configs; ConfigStore
     // seeds InflationRates.Seed when absent and never overwrites a user-edited table (Stage 4 I0).
-    IReadOnlyDictionary<string, double>? FoodInflationByYear = null);
+    IReadOnlyDictionary<string, double>? FoodInflationByYear = null,
+    // Smart Week (v3, grill Q4): soft preference only — meals meeting the goal outrank misses, never a
+    // hard filter. null = off. Whole-food preference nudges mostly_whole recipes up, never excludes.
+    double? ProteinPerServingGoal = null,
+    bool PreferWholeFoodForward = false);

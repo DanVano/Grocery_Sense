@@ -2,7 +2,7 @@ using GrocerySense.Core;
 using GrocerySense.Core.Abstractions;
 using GrocerySense.Data;
 using GrocerySense.Data.Repositories;
-using Xunit;
+using static GrocerySense.Tests.OcrFixtures;
 
 namespace GrocerySense.Tests;
 
@@ -24,7 +24,7 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
     // ---------------- success = committed, never attempted ----------------
 
     [Fact]
-    public async Task All_fail_sync_leaves_NeedsSync_true_and_records_the_failure()
+    public async Task All_fail_sync_records_no_success_and_keeps_the_failure()
     {
         using (var conn = _factory.Open()) StoresRepo.CreateStore(conn, "Mart");
         var svc = Build(new FuncProvider(_ => throw new InvalidOperationException("network down")));
@@ -33,10 +33,9 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
 
         Assert.Equal(0, result.StoresSynced);
         Assert.Single(result.Errors);
-        Assert.True(svc.NeedsSync()); // an all-fail run must NOT buy a 3.5-day silent blackout
         var meta = svc.ReadMeta();
         Assert.NotNull(meta.Attempt);
-        Assert.Null(meta.Success);
+        Assert.Null(meta.Success); // no success = no 3.5-day silent blackout bought by an all-fail run
         Assert.Equal("Mart: fetch_failed", meta.Failure); // redacted: store + reason class only
     }
 
@@ -79,7 +78,7 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
     {
         WriteKeyedMeta($"attempt={DateTimeOffset.UtcNow.AddMinutes(-2):o}");
         using (var conn = _factory.Open()) StoresRepo.CreateStore(conn, "Mart");
-        var provider = new FuncProvider(_ => Array.Empty<Dictionary<string, object?>>());
+        var provider = new FuncProvider(_ => Array.Empty<ProviderDeal>());
 
         var result = await Build(provider).RunSyncAsync(force: true);
 
@@ -92,7 +91,7 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
     {
         WriteKeyedMeta($"success={DateTimeOffset.UtcNow.AddHours(6):o}");
         using (var conn = _factory.Open()) StoresRepo.CreateStore(conn, "Mart");
-        var provider = new FuncProvider(_ => Array.Empty<Dictionary<string, object?>>());
+        var provider = new FuncProvider(_ => Array.Empty<ProviderDeal>());
 
         var result = await Build(provider).RunSyncAsync(force: false);
 
@@ -125,6 +124,74 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
         var second = await svc.RunSyncAsync(force: true);
         Assert.Equal("throttled", second.SkippedReason);
         Assert.Equal(1, provider.Calls);
+    }
+
+    // Retry-After hygiene on the unofficial endpoint: a hostile 7-day header clamps to MaxRetryAfter
+    // (24 h) so the app can't be locked out for more than a day.
+    [Fact]
+    public async Task Hostile_retry_after_is_clamped_to_the_max_backoff()
+    {
+        using (var conn = _factory.Open()) StoresRepo.CreateStore(conn, "Mart");
+        var svc = Build(new FuncProvider(_ =>
+            throw new FlyerProviderThrottledException("429", TimeSpan.FromDays(7))));
+
+        await svc.RunSyncAsync(force: true);
+
+        var rnb = svc.ReadMeta().RetryNotBefore;
+        Assert.NotNull(rnb);
+        var now = DateTimeOffset.UtcNow;
+        Assert.InRange(rnb!.Value,
+            now + FlyerSyncService.MaxRetryAfter - TimeSpan.FromMinutes(5),
+            now + FlyerSyncService.MaxRetryAfter + TimeSpan.FromMinutes(5));
+    }
+
+    // A missing Retry-After still backs off — by DefaultRetryAfter (1 h), not zero.
+    [Fact]
+    public async Task Missing_retry_after_backs_off_by_the_default()
+    {
+        using (var conn = _factory.Open()) StoresRepo.CreateStore(conn, "Mart");
+        var svc = Build(new FuncProvider(_ => throw new FlyerProviderThrottledException("429")));
+
+        await svc.RunSyncAsync(force: true);
+
+        var rnb = svc.ReadMeta().RetryNotBefore;
+        Assert.NotNull(rnb);
+        var now = DateTimeOffset.UtcNow;
+        Assert.InRange(rnb!.Value,
+            now + FlyerSyncService.DefaultRetryAfter - TimeSpan.FromMinutes(5),
+            now + FlyerSyncService.DefaultRetryAfter + TimeSpan.FromMinutes(5));
+    }
+
+    // Mid-run throttle ordering: stores committed BEFORE the throttle survive and count as a success;
+    // the remaining store is never fetched. (The throttle test above has every store failing — this one
+    // pins the partial-success half.)
+    [Fact]
+    public async Task Mid_run_throttle_keeps_earlier_committed_stores_and_skips_the_rest()
+    {
+        int storeA;
+        using (var conn = _factory.Open())
+        {
+            storeA = StoresRepo.CreateStore(conn, "Mart A").Id;   // ListStores orders by name — A, B, C
+            StoresRepo.CreateStore(conn, "Mart B");
+            StoresRepo.CreateStore(conn, "Mart C");
+        }
+        var provider = new FuncProvider(name => name switch
+        {
+            "Mart A" => new[] { Deal("Apples", 2.50) },
+            "Mart B" => throw new FlyerProviderThrottledException("429", TimeSpan.FromMinutes(30)),
+            _ => throw new InvalidOperationException("Mart C must never be fetched"),
+        });
+        var svc = Build(provider);
+
+        var result = await svc.RunSyncAsync(force: true);
+
+        Assert.Equal(2, provider.Calls);   // A + B; C never attempted
+        Assert.Equal(1, result.StoresSynced);
+        using (var conn = _factory.Open())
+            Assert.Single(FlyersRepo.ListActiveDeals(conn, storeId: storeA)); // A's commit survived the abort
+        var meta = svc.ReadMeta();
+        Assert.NotNull(meta.Success);      // a partial run with one committed store is still a success
+        Assert.NotNull(meta.RetryNotBefore);
     }
 
     // ---------------- retention ----------------
@@ -163,7 +230,7 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
             FlyersRepo.AddDeals(conn, new[] { NewDealRow(oldAuto, store, "Stale Apples") });
         }
 
-        var result = await Build(new FuncProvider(_ => Array.Empty<Dictionary<string, object?>>()))
+        var result = await Build(new FuncProvider(_ => Array.Empty<ProviderDeal>()))
             .RunSyncAsync(force: true);
 
         Assert.Equal(1, result.StoresSynced); // an empty result is still a committed sync
@@ -171,11 +238,9 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
         Assert.Equal(0L, Count("SELECT COUNT(*) FROM flyer_deals")); // stale deals did not outlive the sync
     }
 
-    private static GrocerySense.Domain.FlyerDeal NewDealRow(int flyerId, int storeId, string title) => new(
-        Id: 0, FlyerId: flyerId, AssetId: null, StoreId: storeId, PageIndex: null,
-        Title: title, Description: null, PriceText: "$1.00", DealQty: null, DealTotal: null,
-        UnitPrice: 1.00m, Unit: "each", NormUnitPrice: null, NormUnit: null, NormNote: null,
-        ItemId: null, MappingConfidence: null, Confidence: null, CreatedAt: null);
+    // TestSeed-qualified: the inherited Deal() builds a ProviderDeal, not a flyer_deals row.
+    private static GrocerySense.Domain.FlyerDeal NewDealRow(int flyerId, int storeId, string title) =>
+        TestSeed.Deal(flyerId, storeId, title, unitPrice: 1.00m, priceText: "$1.00");
 
     // ---------------- meta migration + shared gate ----------------
 
@@ -184,17 +249,17 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
     {
         var legacy = DateTimeOffset.UtcNow.AddDays(-10);
         File.WriteAllText(_metaPath, legacy.ToString("o"));
-        var svc = Build(new FuncProvider(_ => Array.Empty<Dictionary<string, object?>>()));
+        var svc = Build(new FuncProvider(_ => Array.Empty<ProviderDeal>()));
 
         var meta = svc.ReadMeta();
         Assert.Equal(legacy, meta.Success!.Value, TimeSpan.FromSeconds(1)); // legacy reads as success
-        Assert.True(svc.NeedsSync()); // 10 days old -> due
 
         using (var conn = _factory.Open()) StoresRepo.CreateStore(conn, "Mart");
         await svc.RunSyncAsync(force: true);
 
         Assert.Contains("success=", File.ReadAllText(_metaPath)); // rewritten keyed
-        Assert.False(svc.NeedsSync());
+        // A just-completed sync throttles the un-forced path (attempt cooldown, then the success interval).
+        Assert.Equal("too_soon", (await svc.RunSyncAsync(force: false)).SkippedReason);
     }
 
     [Fact]
@@ -202,9 +267,10 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
     {
         using (var conn = _factory.Open()) StoresRepo.CreateStore(conn, "Mart");
         var gate = new FlyerMutationGate();
-        var scheduler = new FlyerSyncScheduler(Build(new FuncProvider(_ => Array.Empty<Dictionary<string, object?>>())), gate);
-        var ingest = new FlyerIngestService(new NullLayout(), new OcrGate(), gate, _factory,
-            new IngredientMappingService(_factory), new UnitNormalizationService(), new MultiBuyDealService());
+        var scheduler = new FlyerSyncScheduler(Build(new FuncProvider(_ => Array.Empty<ProviderDeal>())), gate);
+        var mapper = new IngredientMappingService(_factory);
+        var ingest = new FlyerIngestService(new FakeLayout(new()), new OcrGate(), gate, _factory, mapper,
+            new DealEnricher(mapper, new UnitNormalizationService(), new MultiBuyDealService()));
 
         Assert.True(gate.TryEnter()); // something else holds the flyer-write gate
         try
@@ -226,10 +292,4 @@ public sealed class FlyerSyncHardeningTests : FlyerSyncTestBase
         Assert.Null(after.SkippedReason);
     }
 
-    private sealed class NullLayout : IFlyerLayoutClient
-    {
-        public Task<(string OperationId, Dictionary<string, object?> RawJson)> AnalyzeLayoutFileAsync(
-            string filePath, CancellationToken ct = default) =>
-            Task.FromResult(("op", new Dictionary<string, object?>()));
-    }
 }

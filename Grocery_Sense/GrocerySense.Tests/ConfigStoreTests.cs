@@ -1,15 +1,10 @@
-using System.Text.Json;
 using GrocerySense.Core;
-using Xunit;
 
 namespace GrocerySense.Tests;
 
-public sealed class ConfigStoreTests : IDisposable
+public sealed class ConfigStoreTests : TempDirTestBase
 {
-    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"gs_cfg_{Guid.NewGuid():N}");
 
-    public ConfigStoreTests() => Directory.CreateDirectory(_dir);
-    public void Dispose() { try { Directory.Delete(_dir, recursive: true); } catch { /* temp */ } }
 
     private ConfigStore New() => new(_dir);
     private string ConfigPath => Path.Combine(_dir, "user_config.json");
@@ -29,11 +24,10 @@ public sealed class ConfigStoreTests : IDisposable
         var store = New();
         var cfg = store.Load();
 
-        ((List<string>)cfg.Household.Members[0].Profile["allergies"]!).Add("peanuts");
+        cfg.Preferences!.Allergies.Add("peanuts");
 
-        // A handed-out snapshot must not mutate the cache — a fresh Load has the unmodified profile.
-        var reloaded = store.Load();
-        Assert.DoesNotContain("peanuts", (List<string>)reloaded.Household.Members[0].Profile["allergies"]!);
+        // A handed-out snapshot must not mutate the cache — a fresh Load has the unmodified preferences.
+        Assert.DoesNotContain("peanuts", store.Load().Preferences!.Allergies);
     }
 
     [Fact]
@@ -51,17 +45,41 @@ public sealed class ConfigStoreTests : IDisposable
         Assert.Equal(450.0, reloaded.MonthlyBudget);
     }
 
+    // ---- v3 Smart Week prefs (grill Q4): backward-compatible nullable goal + whole-food toggle ----
+
+    [Fact]
+    public void Smart_week_prefs_default_off_and_round_trip()
+    {
+        var store = New();
+        var cfg = store.Load();
+        Assert.Null(cfg.ProteinPerServingGoal);   // old configs lack the fields -> defaults
+        Assert.False(cfg.PreferWholeFoodForward);
+
+        store.Save(cfg with { ProteinPerServingGoal = 25.0, PreferWholeFoodForward = true });
+        var reloaded = New().Load();
+        Assert.Equal(25.0, reloaded.ProteinPerServingGoal);
+        Assert.True(reloaded.PreferWholeFoodForward);
+    }
+
+    [Fact]
+    public void Invalid_protein_goal_normalizes_to_null()
+    {
+        var store = New();
+        store.Save(store.Load() with { ProteinPerServingGoal = -5.0 });
+        Assert.Null(New().Load().ProteinPerServingGoal);
+    }
+
     [Fact]
     public void Load_rereads_after_external_file_change()
     {
         var store = New();
-        store.Save(store.Load() with { City = "Ottawa" });
-        Assert.Equal("Ottawa", store.Load().City);
+        store.Save(store.Load() with { PostalCode = "K1A0B1" });
+        Assert.Equal("K1A0B1", store.Load().PostalCode);
 
         // Same instance must notice an out-of-band write (mtime/size key changes).
         var other = New();
-        other.Save(other.Load() with { City = "Toronto" });
-        Assert.Equal("Toronto", store.Load().City);
+        other.Save(other.Load() with { PostalCode = "M5V2T6" });
+        Assert.Equal("M5V2T6", store.Load().PostalCode);
     }
 
     [Fact]
@@ -94,23 +112,58 @@ public sealed class ConfigStoreTests : IDisposable
     }
 
     [Fact]
-    public void Member_profile_concrete_types_survive_source_gen_roundtrip()
+    public void Household_preferences_survive_the_source_gen_roundtrip()
     {
-        // Exercises ProfileDictionaryConverter.Write over the concrete types a fresh (never-round-tripped)
-        // profile holds: Dictionary<string,double>, List<string>, bool. They must reload as JsonElement.
         var store = New();
-        var cfg = store.Load();
-        var profile = cfg.Household.Members[0].Profile;
-        profile["preferred_protein_weights"] = new Dictionary<string, double> { ["chicken"] = 2.0 };
-        profile["favorite_cuisines"] = new List<string> { "thai", "italian" };
-        profile["eats_meat"] = false;
-        store.Save(cfg);
+        store.Save(store.Load() with
+        {
+            Preferences = new HouseholdPreferences(
+                Allergies: ["peanuts"], HardExcludes: [], SoftExcludes: [], ExcludedProteins: ["lamb"],
+                FavoriteCuisines: ["thai", "italian"],
+                PreferredProteinWeights: new Dictionary<string, double> { ["chicken"] = 2.0 }),
+        });
 
-        var reloaded = New().Load().Household.Members[0].Profile; // fresh instance -> reads from disk
-        Assert.Equal(2.0, ((JsonElement)reloaded["preferred_protein_weights"]!).GetProperty("chicken").GetDouble());
-        var cuisines = ((JsonElement)reloaded["favorite_cuisines"]!).EnumerateArray().Select(e => e.GetString()).ToList();
-        Assert.Contains("thai", cuisines);
-        Assert.False(((JsonElement)reloaded["eats_meat"]!).GetBoolean());
+        var reloaded = New().Load().Preferences!; // fresh instance -> reads from disk
+        Assert.Equal(2.0, reloaded.PreferredProteinWeights["chicken"]);
+        Assert.Contains("thai", reloaded.FavoriteCuisines);
+        Assert.Contains("peanuts", reloaded.Allergies);
+        Assert.Contains("lamb", reloaded.ExcludedProteins);
+    }
+
+    // Configs written before the typed record kept these six keys on the master member's profile dict.
+    // Losing them silently would wipe the user's allergies, so Load lifts them once.
+    [Fact]
+    public void Legacy_member_profile_is_lifted_into_household_preferences()
+    {
+        File.WriteAllText(ConfigPath, """
+            {
+              "profile_version": 2,
+              "postal_code": "K1A0B1",
+              "household": {
+                "primary_member_id": 1,
+                "active_member_id": 1,
+                "members": [
+                  {
+                    "id": 1, "name": "Primary", "role": "master",
+                    "profile": {
+                      "allergies": ["Peanuts"],
+                      "hard_excludes": ["pork"],
+                      "favorite_cuisines": ["thai"],
+                      "preferred_protein_weights": { "chicken": 2.0 },
+                      "diet": "meat eater"
+                    }
+                  }
+                ]
+              }
+            }
+            """);
+
+        var prefs = New().Load().Preferences!;
+
+        Assert.Contains("peanuts", prefs.Allergies); // lifted AND normalized to lowercase
+        Assert.Contains("pork", prefs.HardExcludes);
+        Assert.Contains("thai", prefs.FavoriteCuisines);
+        Assert.Equal(2.0, prefs.PreferredProteinWeights["chicken"]);
     }
 
     [Fact]

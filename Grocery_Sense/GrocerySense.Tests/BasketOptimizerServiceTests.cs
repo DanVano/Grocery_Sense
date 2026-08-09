@@ -1,19 +1,15 @@
 using GrocerySense.Core;
 using GrocerySense.Data.Repositories;
 using Microsoft.Data.Sqlite;
-using Xunit;
+using static GrocerySense.Tests.TestSeed;
 
 namespace GrocerySense.Tests;
 
 // The 8 spec-driven golden cases for the BasketOptimizer redesign (PORTING.md Phase 4 verify), plus the
 // plan write-back + no-partial-rows tests.
-public sealed class BasketOptimizerServiceTests : IDisposable
+public sealed class BasketOptimizerServiceTests : TempDirTestBase
 {
-    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"gs_opt_{Guid.NewGuid():N}");
-    public BasketOptimizerServiceTests() => Directory.CreateDirectory(_dir);
-    public void Dispose() { try { Directory.Delete(_dir, recursive: true); } catch { /* temp */ } }
 
-    private static readonly string Today = DateTime.UtcNow.ToString("yyyy-MM-dd");
 
     private (BasketOptimizerService Svc, ConfigStore Config) Build(TempDb db)
     {
@@ -153,7 +149,7 @@ public sealed class BasketOptimizerServiceTests : IDisposable
         var (svc, config) = Build(db);
         config.Save(config.Load() with { }); // ensure file exists
         var cfg = config.Load();
-        cfg.Household.Members[0].Profile["hard_excludes"] = new List<string> { "pork" };
+        cfg = cfg with { Preferences = cfg.Preferences! with { HardExcludes = ["pork"] } };
         config.Save(cfg);
 
         int a = Store(db, "A");
@@ -226,6 +222,137 @@ public sealed class BasketOptimizerServiceTests : IDisposable
 
         Assert.Equal(a, StoreOf(r, steak));
         Assert.DoesNotContain(r.Warnings, w => w.Contains("wait for sale"));
+    }
+
+    // AggregatePriority: a normal row for the same item overrides a wait_for_sale row — the item is
+    // planned even though it is NOT on sale (both wait tests above use single-row items).
+    [Fact]
+    public void Normal_row_overrides_wait_for_sale_row_for_the_same_item()
+    {
+        using var db = new TempDb();
+        var (svc, _) = Build(db);
+        var a = Store(db, "A");
+        var steak = ItemsRepo.CreateItem(db.Conn, "steak").Id;
+        ShoppingListRepo.AddItem(db.Conn, "steak", itemId: steak, priority: "wait_for_sale");
+        ShoppingListRepo.AddItem(db.Conn, "steak", itemId: steak); // second row defaults to "normal"
+        Price(db, steak, a, 10); Price(db, steak, a, 10); Price(db, steak, a, 10); // usual ~10 => not on sale
+
+        var r = svc.Optimize("best_savings");
+
+        Assert.Equal(a, StoreOf(r, steak));
+        Assert.DoesNotContain(r.Warnings, w => w.Contains("wait for sale"));
+    }
+
+    // PhraseSafeHit doubles as the Deals-page allergen gate — pin its whole-word/phrase semantics directly.
+    [Theory]
+    [InlineData("popcorn", "corn", false)]                    // whole-word: excluding corn must not hide popcorn
+    [InlineData("corn flakes", "corn", true)]
+    [InlineData("Corn Flakes", "CORN", true)]                 // case-insensitive on both sides
+    [InlineData("extra virgin olive oil", "olive oil", true)] // multi-word term matches its full phrase
+    [InlineData("olive tapenade", "olive oil", false)]        // ...never just one of its words
+    [InlineData("canola oil", "olive oil", false)]
+    public void PhraseSafeHit_matches_whole_words_and_full_phrases_only(string text, string term, bool expected)
+        => Assert.Equal(expected, BasketOptimizerService.PhraseSafeHit(text, term));
+
+    // ---------------- exact threshold boundaries at the default gates ----------------
+    // Move gate is coded `cand <= price * (1 - pct)` (inclusive), store gate `saving >= minSave`
+    // (inclusive). 10.00 * (1 - 0.10) == 9.00 exactly in doubles, so these boundaries are FP-safe.
+
+    // qty 6 makes the would-be saving $5.94/$6.00, comfortably over the $5 floor — so the ONLY thing
+    // separating these two tests is the percent comparison itself.
+    [Fact]
+    public void Item_exactly_ten_percent_cheaper_moves_stores()
+    {
+        using var db = new TempDb();
+        var (svc, _) = Build(db);
+        int a = Store(db, "A"), b = Store(db, "B");
+        int anchor = Listed(db, "anchor"), y = Listed(db, "y", quantity: 6);
+        Price(db, anchor, a, 1.00); Price(db, anchor, b, 50.00); // keeps A primary
+        Price(db, y, a, 10.00); Price(db, y, b, 9.00);           // exactly 10% cheaper
+
+        var r = svc.Optimize("best_savings");
+
+        Assert.Equal(2, r.Stores.Count);
+        Assert.Equal(b, StoreOf(r, y));
+    }
+
+    [Fact]
+    public void Item_just_under_ten_percent_cheaper_stays_at_primary()
+    {
+        using var db = new TempDb();
+        var (svc, _) = Build(db);
+        int a = Store(db, "A"), b = Store(db, "B");
+        int anchor = Listed(db, "anchor"), y = Listed(db, "y", quantity: 6);
+        Price(db, anchor, a, 1.00); Price(db, anchor, b, 50.00);
+        Price(db, y, a, 10.00); Price(db, y, b, 9.01);           // 9.9% cheaper — under the gate
+
+        var r = svc.Optimize("best_savings");
+
+        Assert.Single(r.Stores);
+        Assert.Equal(a, StoreOf(r, y));
+    }
+
+    // Both floor tests are 50% cheaper (far past the percent gate) — only the dollar floor decides.
+    [Fact]
+    public void Store_saving_of_exactly_five_dollars_joins()
+    {
+        using var db = new TempDb();
+        var (svc, _) = Build(db);
+        int a = Store(db, "A"), b = Store(db, "B");
+        int anchor = Listed(db, "anchor"), y = Listed(db, "y");
+        Price(db, anchor, a, 1.00); Price(db, anchor, b, 50.00);
+        Price(db, y, a, 10.00); Price(db, y, b, 5.00);           // saving exactly $5.00
+
+        var r = svc.Optimize("best_savings");
+
+        Assert.Equal(2, r.Stores.Count);
+        Assert.Equal(b, StoreOf(r, y));
+    }
+
+    [Fact]
+    public void Store_saving_just_under_five_dollars_is_refused()
+    {
+        using var db = new TempDb();
+        var (svc, _) = Build(db);
+        int a = Store(db, "A"), b = Store(db, "B");
+        int anchor = Listed(db, "anchor"), y = Listed(db, "y");
+        Price(db, anchor, a, 1.00); Price(db, anchor, b, 50.00);
+        Price(db, y, a, 10.00); Price(db, y, b, 5.01);           // saving $4.99
+
+        var r = svc.Optimize("best_savings");
+
+        Assert.Single(r.Stores);
+        Assert.Equal(a, StoreOf(r, y));
+    }
+
+    // The cap is `plannedStores.Count < maxStores`: the same fully-qualifying store refused at the
+    // default 3 is admitted once the setting says 4 — the cap alone was the refusal.
+    [Fact]
+    public void Fourth_qualifying_store_is_refused_at_cap_and_admitted_when_raised()
+    {
+        using var db = new TempDb();
+        var (svc, config) = Build(db); // default maxStores = 3
+        int a = Store(db, "A"), b = Store(db, "B"), c = Store(db, "C"), d = Store(db, "D");
+        // anchor stays at A so the primary's plan is never empty (an empty store plan is dropped from the result)
+        int anchor = Listed(db, "anchor");
+        Price(db, anchor, a, 1); Price(db, anchor, b, 50); Price(db, anchor, c, 50); Price(db, anchor, d, 50);
+        int i1 = Listed(db, "i1"), i2 = Listed(db, "i2"), i3 = Listed(db, "i3");
+        foreach (var id in new[] { i1, i2, i3 }) Price(db, id, a, 20);
+        // each rival is cheap on exactly one item (>=10% and >=$5), expensive elsewhere (A stays primary)
+        Price(db, i1, b, 14); Price(db, i2, b, 30); Price(db, i3, b, 30); // save 6 — the weakest rival
+        Price(db, i1, c, 30); Price(db, i2, c, 13); Price(db, i3, c, 30); // save 7
+        Price(db, i1, d, 30); Price(db, i2, d, 30); Price(db, i3, d, 12); // save 8
+
+        var capped = svc.Optimize("best_savings");
+        Assert.Equal(3, capped.Stores.Count);
+        Assert.DoesNotContain(capped.Stores, s => s.StoreId == b); // qualifies, refused by the cap alone
+        Assert.Equal(a, StoreOf(capped, i1));
+
+        config.Save(config.Load() with { MaxStores = 4 });
+        var raised = svc.Optimize("best_savings");
+        Assert.Equal(b, StoreOf(raised, i1)); // admitted now — the cap alone was the refusal
+        Assert.Equal(4, raised.Stores.Count); // anchor keeps A in the plan, B/C/D each carry one item
+        Assert.Equal(a, StoreOf(raised, anchor));
     }
 
     // I2: usualAvg is now inflation-adjusted + recency-weighted, so an old cheap price no longer drags the
@@ -367,11 +494,7 @@ public sealed class BasketOptimizerServiceTests : IDisposable
         Price(db, milk, store, 10.0); // recent non-flyer price
 
         var flyerId = FlyersRepo.CreateFlyerBatch(db.Conn, store, Today, Today);
-        FlyersRepo.AddDeals(db.Conn, new[] { new GrocerySense.Domain.FlyerDeal(
-            Id: 0, FlyerId: flyerId, AssetId: null, StoreId: store, PageIndex: null,
-            Title: "Milk", Description: null, PriceText: null, DealQty: null, DealTotal: null,
-            UnitPrice: 7.0m, Unit: "each", NormUnitPrice: null, NormUnit: null, NormNote: null,
-            ItemId: milk, MappingConfidence: null, Confidence: null, CreatedAt: null) });
+        FlyersRepo.AddDeals(db.Conn, new[] { Deal(flyerId, store, "Milk", unitPrice: 7.0m, itemId: milk) });
 
         var plan = Assert.Single(Assert.Single(svc.Optimize("best_savings").Stores).Items);
         Assert.Equal("flyer", plan.Source);
@@ -384,7 +507,7 @@ public sealed class BasketOptimizerServiceTests : IDisposable
         using var db = new TempDb();
         var (svc, config) = Build(db);
         var cfg = config.Load();
-        cfg.Household.Members[0].Profile["hard_excludes"] = new List<string> { "pork" };
+        cfg = cfg with { Preferences = cfg.Preferences! with { HardExcludes = ["pork"] } };
         config.Save(cfg);
 
         var store = Store(db, "A");

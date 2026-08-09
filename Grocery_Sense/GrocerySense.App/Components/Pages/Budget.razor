@@ -1,4 +1,5 @@
-﻿@page "/budget"
+@page "/budget"
+@inherits BusyComponent
 @inject BudgetService BudgetSvc
 
 <MudText Typo="Typo.h5" GutterBottom="true">Budget</MudText>
@@ -16,9 +17,7 @@
 
 @if (_status is null)
 {
-    <div class="d-flex justify-center pa-8">
-        <MudProgressCircular Indeterminate="true" aria-label="Loading" />
-    </div>
+    <Loading />
 }
 else
 {
@@ -52,6 +51,23 @@ else
             </MudText>
         }
     </MudPaper>
+
+    @* Realized savings (V3 Phase 5): closed-trip ledger only. Unavailable states stay visible and honest
+       — a month with trips but no computable savings says so, never $0. *@
+    @if (_savings is { } sav && sav.TripCount > 0)
+    {
+        <MudPaper Class="pa-3 mb-3" Outlined="true">
+            <MudText Typo="Typo.subtitle1" GutterBottom="true">Realized savings</MudText>
+            <MudText Typo="Typo.body2">
+                @(sav.Total is { } t
+                    ? t >= 0
+                        ? $"Saved ${t:0.00} vs your usual prices across {sav.TripsWithSavings} closed trip(s)."
+                        : $"Spent ${Math.Abs(t):0.00} more than usual across {sav.TripsWithSavings} closed trip(s)."
+                    : $"{sav.TripCount} closed trip(s), but not enough prior price history to compute savings yet.")
+            </MudText>
+            <MudText Typo="Typo.caption">Basis: prior receipt medians, same unit, this receipt excluded.</MudText>
+        </MudPaper>
+    }
 
     <MudPaper Class="pa-3 mb-3" Outlined="true">
         <MudText Typo="Typo.subtitle1" GutterBottom="true">Month-end forecast</MudText>
@@ -120,12 +136,11 @@ else
 
 @code {
     private BudgetStatus? _status;
-    private IReadOnlyList<SpendTrendPoint>? _trend;
+    private IReadOnlyList<MonthSpend>? _trend;
     private IReadOnlyList<StoreMonthSpend>? _byStore;
     private InflationContext? _inflation;
+    private MonthlySavings? _savings;
     private double? _budgetInput;
-    private bool _busy;
-    private string? _error;
 
     protected override Task OnInitializedAsync() => ReloadAsync();
 
@@ -141,25 +156,17 @@ else
         try
         {
             _error = null;
-            (_status, _trend, _byStore, _inflation) = await Task.Run(() =>
+            (_status, _trend, _byStore, _inflation, _savings) = await Task.Run(() =>
                 (BudgetSvc.GetBudgetStatus(), BudgetSvc.GetTrend(), BudgetSvc.GetMonthStoreBreakdown(),
-                 BudgetSvc.GetInflationContext()));
+                 BudgetSvc.GetInflationContext(), BudgetSvc.GetMonthRealizedSavings()));
             _budgetInput = _status.Budget is decimal b ? (double)b : null;
         }
         catch (Exception ex) { _error = ex.Message; }
     }
 
-    private async Task SaveAsync()
+    private Task SaveAsync()
     {
-        _busy = true;
-        try
-        {
-            _error = null;
-            var amount = _budgetInput;
-            await Task.Run(() => BudgetSvc.SaveMonthlyBudget(amount));
-            await ReloadAsync();
-        }
-        catch (Exception ex) { _error = ex.Message; }
-        finally { _busy = false; }
+        var amount = _budgetInput;
+        return GuardAsync(() => BudgetSvc.SaveMonthlyBudget(amount), ReloadAsync);
     }
 }

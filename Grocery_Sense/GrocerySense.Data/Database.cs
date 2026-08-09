@@ -378,6 +378,49 @@ public static class Database
         // no item_id prefix) lets the range seek instead, so the cost tracks the window, not total history.
         // Additive index only; no data change.
         "CREATE INDEX idx_prices_coalesced_date ON prices(date(COALESCE(date, created_at)));",
+
+        // ----- Migration 10: the confirmed Smart Week plan (V3 Phase 3, grill Q11) -----
+        // SINGLETON row (CHECK id = 1, INSERT OR REPLACE): the one currently-confirmed plan. Lives in
+        // SQLite, not config JSON, so it commits atomically WITH the shopping-list upsert and rides DB
+        // backup/export. snapshot_json holds recipe ids/names, confirmed goals, and reviewed
+        // ingredient->item mappings — item ids inside JSON escape MergeItems remapping (the FK sweep only
+        // covers item_id COLUMNS), so every read path must validate ids and fall back by normalized name.
+        """
+        CREATE TABLE selected_smart_week_plan (
+            id            INTEGER PRIMARY KEY CHECK (id = 1),
+            week_start    TEXT NOT NULL,
+            confirmed_at  TEXT NOT NULL,
+            snapshot_json TEXT NOT NULL
+        );
+        """,
+
+        // ----- Migration 11: trip close-out ledger (V3 Phase 5, grill Q12 — Codex-hardened) -----
+        // One row per CLOSED trip. UNIQUE(receipt_id) makes double-close impossible (and with it, monthly
+        // double-counting); ON DELETE CASCADE ties the ledger row's life to its receipt — the delete-with-
+        // backup flow snapshots it (ReceiptSnapshot.Trip) and restore relinks it to the new receipt id.
+        // Money columns are TEXT-decimal per house rule; realized_saving is NULL (not $0) when no line
+        // qualified. No item_id column and no per-line table — line detail stays derivable from
+        // receipt_line_items; close-time medians are recorded only in aggregate (basis + counts).
+        """
+        CREATE TABLE trips (
+            id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+            receipt_id             INTEGER NOT NULL UNIQUE REFERENCES receipts(id) ON DELETE CASCADE,
+            store_id               INTEGER REFERENCES stores(id),
+            trip_date              TEXT NOT NULL,
+            planned_estimate       TEXT,
+            planned_estimate_basis TEXT,
+            planned_unknown_count  INTEGER,
+            actual_total           TEXT,
+            realized_saving        TEXT,
+            saving_basis           TEXT,
+            mapped_line_count      INTEGER NOT NULL DEFAULT 0,
+            qualifying_line_count  INTEGER NOT NULL DEFAULT 0,
+            matched_planned_count  INTEGER NOT NULL DEFAULT 0,
+            unplanned_count        INTEGER NOT NULL DEFAULT 0,
+            created_at             TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX idx_trips_trip_date ON trips(trip_date);
+        """,
     };
 
     /// <summary>Highest schema version this build knows how to produce.</summary>

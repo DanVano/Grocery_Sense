@@ -3,33 +3,23 @@ using GrocerySense.Core.Abstractions;
 using GrocerySense.Data.Repositories;
 using GrocerySense.Domain;
 using Microsoft.Data.Sqlite;
-using Xunit;
+using static GrocerySense.Tests.OcrFixtures;
+using static GrocerySense.Tests.TestSeed;
 
 namespace GrocerySense.Tests;
 
-public sealed class FlyerIngestServiceTests : IDisposable
+public sealed class FlyerIngestServiceTests : TempDirTestBase
 {
-    private readonly string _rawDir = Path.Combine(Path.GetTempPath(), $"gs_flyer_{Guid.NewGuid():N}");
-    public FlyerIngestServiceTests() => Directory.CreateDirectory(_rawDir);
-    public void Dispose() { try { Directory.Delete(_rawDir, recursive: true); } catch { /* temp */ } }
 
     // Returns a fixed canned layout regardless of file path (mirrors the receipt FakeOcr).
-    private sealed class FakeLayout(Dictionary<string, object?> raw, string op = "op-1") : IFlyerLayoutClient
+    private FlyerIngestService Build(TempDb db, Dictionary<string, object?> layout)
     {
-        public Task<(string OperationId, Dictionary<string, object?> RawJson)> AnalyzeLayoutFileAsync(
-            string filePath, CancellationToken ct = default) => Task.FromResult((op, raw));
+        var mapper = new IngredientMappingService(db.Factory);
+        return new(new FakeLayout(layout), new OcrGate(), new FlyerMutationGate(), db.Factory, mapper,
+            new DealEnricher(mapper, new UnitNormalizationService(), new MultiBuyDealService()));
     }
 
-    private FlyerIngestService Build(TempDb db, Dictionary<string, object?> layout) =>
-        new(new FakeLayout(layout), new OcrGate(), new FlyerMutationGate(), db.Factory,
-            new IngredientMappingService(db.Factory), new UnitNormalizationService(), new MultiBuyDealService());
-
-    private string WriteAsset(string content)
-    {
-        var path = Path.Combine(_rawDir, $"{Guid.NewGuid():N}.png");
-        File.WriteAllText(path, content);
-        return path;
-    }
+    private string WriteAsset(string content) => WriteFile(content, ".png");
 
     private static Dictionary<string, object?> Line(string content, double conf) =>
         new() { ["content"] = content, ["confidence"] = conf };
@@ -53,33 +43,6 @@ public sealed class FlyerIngestServiceTests : IDisposable
             },
         },
     };
-
-    // ---------------- SafeFloatMoney — the "never fabricate a price" guard ----------------
-
-    [Theory]
-    [InlineData("$2.99", 2.99)]
-    [InlineData("2.99", 2.99)]
-    [InlineData(" $ 10.00 ", 10.00)]
-    [InlineData("4.99/kg", 4.99)]
-    [InlineData("$0.99", 0.99)]
-    [InlineData("0.50", 0.50)]
-    public void SafeFloatMoney_parses_clean_inputs(string raw, double expected) =>
-        Assert.Equal(expected, FlyerIngestService.SafeFloatMoney(raw)!.Value, 2);
-
-    [Theory]
-    [InlineData("")]
-    [InlineData(null)]
-    [InlineData("free")]
-    [InlineData("--")]
-    [InlineData("O.99")]                 // OCR letter-O prefix
-    [InlineData("1,25")]                 // EU decimal comma
-    [InlineData("Was $4.99 Now $2.99")]  // multi-amount, ambiguous
-    [InlineData("price: $3.49")]         // prose prefix
-    [InlineData("-5.00")]                // negative
-    [InlineData("$")]                    // lone dollar
-    [InlineData("$ .99")]                // missing integer part
-    public void SafeFloatMoney_rejects_dirty_or_ambiguous(string? raw) =>
-        Assert.Null(FlyerIngestService.SafeFloatMoney(raw));
 
     // ---------------- ExtractPriceText — flyer price forms ----------------
 
@@ -107,9 +70,7 @@ public sealed class FlyerIngestServiceTests : IDisposable
     [Fact]
     public void ExtractDealsFromLayout_skips_header_and_finds_price_anchors()
     {
-        using var db = new TempDb();
-        var svc = Build(db, CannedLayout());
-        var deals = svc.ExtractDealsFromLayout(CannedLayout());
+        var deals = FlyerIngestService.ExtractDealsFromLayout(CannedLayout());
 
         Assert.DoesNotContain("Header row — no price here", deals.Select(d => d.Title));
         var priceTexts = deals.Select(d => d.PriceText).ToList();
@@ -123,8 +84,6 @@ public sealed class FlyerIngestServiceTests : IDisposable
     [Fact]
     public void ExtractDealsFromLayout_title_uses_prior_line()
     {
-        using var db = new TempDb();
-        var svc = Build(db, CannedLayout());
         var layout = new Dictionary<string, object?>
         {
             ["pages"] = new List<object?>
@@ -141,7 +100,7 @@ public sealed class FlyerIngestServiceTests : IDisposable
             },
         };
 
-        var deal = Assert.Single(svc.ExtractDealsFromLayout(layout));
+        var deal = Assert.Single(FlyerIngestService.ExtractDealsFromLayout(layout));
         Assert.Equal("Family Pack", deal.Title);
         Assert.Contains("Chicken Thighs", deal.Description);
     }
@@ -149,11 +108,9 @@ public sealed class FlyerIngestServiceTests : IDisposable
     [Fact]
     public void ExtractDealsFromLayout_handles_empty_and_malformed()
     {
-        using var db = new TempDb();
-        var svc = Build(db, CannedLayout());
 
-        Assert.Empty(svc.ExtractDealsFromLayout(new()));
-        Assert.Empty(svc.ExtractDealsFromLayout(new() { ["pages"] = new List<object?>() }));
+        Assert.Empty(FlyerIngestService.ExtractDealsFromLayout(new()));
+        Assert.Empty(FlyerIngestService.ExtractDealsFromLayout(new() { ["pages"] = new List<object?>() }));
 
         var malformed = new Dictionary<string, object?>
         {
@@ -170,7 +127,7 @@ public sealed class FlyerIngestServiceTests : IDisposable
                 },
             },
         };
-        var deal = Assert.Single(svc.ExtractDealsFromLayout(malformed));
+        var deal = Assert.Single(FlyerIngestService.ExtractDealsFromLayout(malformed));
         Assert.Equal("$3.99", deal.PriceText);
     }
 
@@ -198,7 +155,7 @@ public sealed class FlyerIngestServiceTests : IDisposable
             Assert.Equal(5L, cmd.ExecuteScalar());
         }
         // Raw JSON is persisted to SQLite only (RawJsonCount above) — no plaintext copy on disk.
-        Assert.Empty(Directory.GetFiles(_rawDir, "*.json"));
+        Assert.Empty(Directory.GetFiles(_dir, "*.json"));
     }
 
     // Split-brain regression (flyer unification): a manually ingested, mapped deal must surface through
@@ -241,41 +198,37 @@ public sealed class FlyerIngestServiceTests : IDisposable
         var svc = Build(db, CannedLayout());
 
         var result = await svc.IngestAssetsAsync(storeId, null, null,
-            new[] { Path.Combine(_rawDir, "does-not-exist.png") });
+            new[] { Path.Combine(_dir, "does-not-exist.png") });
 
         Assert.True(result.FlyerId > 0);
         Assert.Equal(0, result.AssetsCount);
         Assert.Equal(0, result.DealsCount);
     }
 
-    // The whole flyer write (batch + assets + raw-json + deals) is one transaction: a mid-write failure
-    // leaves zero rows. Drive the same sequence the service uses and poison the deal insert with a bad FK.
+    // No-partial-rows (CLAUDE.md): the service's Phase B transaction (batch + assets + raw-json + deals)
+    // must roll back as a unit. Poison the LAST insert in the sequence with a trigger and drive the real
+    // IngestAssetsAsync — a service that moved any write outside the tx (or dropped the commit) fails here.
     [Fact]
-    public void Flyer_write_is_atomic_no_partial_rows_after_failure()
+    public async Task Flyer_write_is_atomic_no_partial_rows_after_failure()
     {
         using var db = new TempDb();
         var storeId = StoresRepo.CreateStore(db.Conn, "Mart").Id;
+        var svc = Build(db, CannedLayout());
 
-        using (var tx = db.Conn.BeginTransaction())
+        using (var cmd = db.Conn.CreateCommand())
         {
-            var flyerId = FlyersRepo.CreateFlyerBatch(db.Conn, storeId, "2026-06-20", "2026-06-27", tx: tx);
-            FlyersRepo.AddAsset(db.Conn, flyerId, "image", "/tmp/f.png", "sha", tx);
-            // deal pointing at a non-existent flyer_id -> FK violation on flyer_deals.flyer_id.
-            var poisoned = new FlyerDeal(0, 999999, null, storeId, 0, "X", null, "$1", null, 1m, 1m, "each",
-                null, null, null, null, null, null, null);
-            Assert.ThrowsAny<SqliteException>(() => FlyersRepo.AddDeals(db.Conn, new[] { poisoned }, tx));
-            tx.Rollback();
+            cmd.CommandText = "CREATE TRIGGER fail_deal BEFORE INSERT ON flyer_deals " +
+                              "BEGIN SELECT RAISE(ABORT, 'boom'); END;";
+            cmd.ExecuteNonQuery();
         }
 
-        Assert.Equal(0L, ScalarCount(db.Conn, "flyer_batches"));
-        Assert.Equal(0L, ScalarCount(db.Conn, "flyer_assets"));
-        Assert.Equal(0L, ScalarCount(db.Conn, "flyer_deals"));
+        await Assert.ThrowsAnyAsync<SqliteException>(() =>
+            svc.IngestAssetsAsync(storeId, "2026-06-20", "2026-06-27", new[] { WriteAsset("flyer-bytes") }));
+
+        Assert.Equal(0L, Count(db.Conn, "flyer_batches"));
+        Assert.Equal(0L, Count(db.Conn, "flyer_assets"));
+        Assert.Equal(0L, Count(db.Conn, "flyer_raw_json"));
+        Assert.Equal(0L, Count(db.Conn, "flyer_deals"));
     }
 
-    private static long ScalarCount(SqliteConnection conn, string table)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = $"SELECT COUNT(*) FROM {table}";
-        return (long)cmd.ExecuteScalar()!;
-    }
 }

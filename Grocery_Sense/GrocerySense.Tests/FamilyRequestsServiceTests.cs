@@ -1,23 +1,18 @@
 using GrocerySense.Core;
 using GrocerySense.Data.Repositories;
-using Xunit;
+using static GrocerySense.Tests.TestSeed;
 
 namespace GrocerySense.Tests;
 
-public sealed class FamilyRequestsServiceTests : IDisposable
+public sealed class FamilyRequestsServiceTests : TempDirTestBase
 {
-    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"gs_family_{Guid.NewGuid():N}");
-    public FamilyRequestsServiceTests() => Directory.CreateDirectory(_dir);
-    public void Dispose() { try { Directory.Delete(_dir, true); } catch { /* temp */ } }
 
-    private static readonly string SampleFixture =
-        Path.Combine(AppContext.BaseDirectory, "Fixtures", "recipes_sample.json");
-
+    
     private (FamilyRequestsService Svc, ConfigStore Config, ShoppingListService List) Build(TempDb db)
     {
         var config = new ConfigStore(_dir);
         var list = new ShoppingListService(db.Factory, new IngredientMappingService(db.Factory));
-        var svc = new FamilyRequestsService(config, new RecipeEngine(SampleFixture),
+        var svc = new FamilyRequestsService(config, new RecipeEngine(Fixtures.RecipesSamplePath),
             new PreferencesService(config), new IngredientMappingService(db.Factory), db.Factory);
         return (svc, config, list);
     }
@@ -26,34 +21,18 @@ public sealed class FamilyRequestsServiceTests : IDisposable
     private (FamilyRequestsService Svc, ConfigStore Config) BuildWithMeals(TempDb db)
     {
         var config = new ConfigStore(_dir);
-        var engine = new RecipeEngine(SampleFixture);
+        var engine = new RecipeEngine(Fixtures.RecipesSamplePath);
         var meals = new MealSuggestionService(engine, priceHistory: null, factory: db.Factory);
         var svc = new FamilyRequestsService(config, engine, new PreferencesService(config),
             new IngredientMappingService(db.Factory), db.Factory, meals);
         return (svc, config);
     }
 
-    private static void SeedActiveFlyerDeal(TempDb db, int storeId, string title, string unitPrice)
-    {
-        using var cmd = db.Conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO flyer_batches (store_id, status, imported_at) VALUES ($s, 'active', datetime('now'));
-            INSERT INTO flyer_deals (flyer_id, store_id, title, unit_price, created_at)
-            VALUES (last_insert_rowid(), $s, $t, $p, datetime('now'));
-            """;
-        cmd.Parameters.AddWithValue("$s", storeId);
-        cmd.Parameters.AddWithValue("$t", title);
-        cmd.Parameters.AddWithValue("$p", unitPrice);
-        cmd.ExecuteNonQuery();
-    }
 
     private void SetMasterAllergies(ConfigStore config, params string[] allergies)
     {
         var cfg = config.Load();
-        var master = config.GetMasterMember();
-        var profile = new Dictionary<string, object?>(master.Profile) { ["allergies"] = allergies.ToList() };
-        var members = cfg.Household.Members.Select(m => m.Id == master.Id ? m with { Profile = profile } : m).ToList();
-        config.Save(cfg with { Household = cfg.Household with { Members = members } });
+        config.Save(cfg with { Preferences = cfg.Preferences! with { Allergies = [.. allergies] } });
     }
 
     [Fact]
@@ -170,6 +149,22 @@ public sealed class FamilyRequestsServiceTests : IDisposable
         Assert.Equal(0, svc.UnreviewedCount());     // and marked reviewed
     }
 
+    // Defense-in-depth: even when a stale /family list surfaces an allergen recipe, PickMeal's own
+    // ProfileFilter recheck must refuse it — throw, and leave zero rows on the shared list.
+    [Fact]
+    public void Meal_pick_of_allergen_recipe_throws_and_writes_no_rows()
+    {
+        using var db = new TempDb();
+        var (svc, config, list) = Build(db);
+        SetMasterAllergies(config, "peanuts");
+        var kid = config.AddMember("Kid");
+
+        Assert.Throws<InvalidOperationException>(() => svc.PickMeal(kid.Id, "Peanut Chicken Noodles"));
+
+        Assert.Empty(list.GetActiveItems());
+        Assert.Equal(0, svc.UnreviewedCount());
+    }
+
     [Fact]
     public void Unknown_recipe_throws()
     {
@@ -216,6 +211,36 @@ public sealed class FamilyRequestsServiceTests : IDisposable
         using (var cmd = db.Conn.CreateCommand())
         {
             cmd.CommandText = "DROP TRIGGER fail_req;";
+            cmd.ExecuteNonQuery();
+        }
+    }
+
+    // No-partial-rows (CLAUDE.md): RemoveRequest soft-deletes the pick's rows + marks reviewed in ONE
+    // transaction — if the reviewed-marking write fails, every soft-delete must roll back with it (a
+    // half-undone pick would leave rows gone but the request still claiming them).
+    [Fact]
+    public void Remove_request_rolls_back_soft_deletes_when_mark_reviewed_fails()
+    {
+        using var db = new TempDb();
+        var (svc, config, list) = Build(db);
+        var kid = config.AddMember("Kid");
+        var req = svc.PickMeal(kid.Id, "Beef Stir Fry")!;
+        Assert.Equal(5, list.GetActiveItems().Count);
+
+        using (var cmd = db.Conn.CreateCommand())
+        {
+            cmd.CommandText = "CREATE TRIGGER fail_rev BEFORE UPDATE ON member_requests " +
+                              "BEGIN SELECT RAISE(ABORT, 'boom'); END;";
+            cmd.ExecuteNonQuery();
+        }
+
+        Assert.ThrowsAny<Microsoft.Data.Sqlite.SqliteException>(() => svc.RemoveRequest(req.Id));
+
+        Assert.Equal(5, list.GetActiveItems().Count); // no partial soft-delete survived the failed undo
+        Assert.Equal(1, svc.UnreviewedCount());       // and the request is still unreviewed
+        using (var cmd = db.Conn.CreateCommand())
+        {
+            cmd.CommandText = "DROP TRIGGER fail_rev;";
             cmd.ExecuteNonQuery();
         }
     }

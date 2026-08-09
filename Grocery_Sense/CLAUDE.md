@@ -5,14 +5,19 @@ intelligence → smart shopping list / deals / trip plan / budget. C# port of a 
 **Client-only with no first-party backend** — not "local-only": selected receipt/flyer images go to
 Azure Document Intelligence and the postal code goes to Flipp (the two disclosed egress points). No
 accounts. CAD/en-CA. **Product targets: Android + iOS ONLY (2026-07-11 decision) —
-the Windows head is a dev-only harness, not a shipping target.** v1 + v2 feature code done; the v2
-release is blocked on user-side hand-offs (Android toolchain, keystore) — current status: `../V2_FOLLOWUPS.md`.
+the Windows head is a dev-only harness, not a shipping target.** v1, v2 and v3 (Smart Week) feature
+code is done; release is blocked on user-side hand-offs (Android toolchain, keystore, physical
+receipt backfill) — current status: `../OPEN_ITEMS.md`.
 
 ## Docs (one level up — code repo is `Grocery_Sense/`, planning lives in `Grocery_Sense_Main/`)
-- `../V2_FOLLOWUPS.md` — what's left + known gaps; **§4 bug-fixing landmines — read before touching merge/backfill/export/alert code.**
-- `../V2_PLAN.md` (v2 phases + decisions) · `../IMPLEMENTATION_NOTES.md` (decision log) · `../brainstorms/` (scope rationale).
-- `../PORTING.md`, `../CONTRACT_AUDIT.md` — historical v1 playbook/ledger; status boxes stale, conventions still binding.
-- `../reference-python/` — the retired Python original (+ `ARCHITECTURE.md`), read-only port reference. When porting behavior, match it via fixtures; when redesigning (e.g. BasketOptimizer), the plan doc wins, not the Python.
+**These are untracked local working notes, not in git.** A fresh clone won't have them; on the dev
+machine they're the source of truth. If one is missing, say so — don't reconstruct it from the code.
+**Three files, one job each** (consolidated 2026-08-09 from six):
+- `../OPEN_ITEMS.md` — **what is still to do.** §1–§7, all user/device/hardware-gated; §6 holds the standing SEC-06 gate and the accepted security risks. Renamed from `OPEN_ITEMS_0721.md`.
+- `../V2_FOLLOWUPS.md` — **what will bite you.** §3 limitations · **§4 the 23 bug-fixing landmines — read before touching merge/backfill/export/restore/share-intake/alert code** · §5 deferred. Filename kept only because ~10 source files cite it in comments by name and section number; §1/§2 deleted.
+- `../IMPLEMENTATION_NOTES.md` — **why it's built this way.** Append-only decision log; also holds the closed security-review record (SEC-01…05, the CSV-injection item, the 2026-07-23 secret scan).
+- `../brainstorms/` + `brainstorms/` — scope rationale, v2/v3 plan Q&A.
+- **Deleted 2026-08-09: `PORTING.md`, `CONTRACT_AUDIT.md`, `V2_PLAN.md`, `V3_PLAN.md`, `PONYTAIL_AUDIT_2026-08-01.md`, `SECURITY_REVIEW_FUTURE_WORK.md`, `reference-python/`.** All executed, superseded, or folded into the three files above. Older docs still cite them by name; those citations are dead, not a sign the file was misplaced. **No Python reference exists any more** — port-parity questions are settled by the fixtures in `GrocerySense.Tests`, nothing else.
 
 ## Layout
 - Five flat projects: `GrocerySense.App` (MAUI Blazor UI), `Core` (services), `Data` (SQLite + repos), `Integrations` (Azure clients), `Tests`.

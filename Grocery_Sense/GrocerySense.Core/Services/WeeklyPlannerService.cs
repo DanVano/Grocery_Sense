@@ -12,47 +12,108 @@ public sealed class WeeklyPlannerService
     private readonly MealSuggestionService _meals;
     private readonly IngredientMappingService _mapper;
     private readonly SqliteConnectionFactory _factory;
+    private readonly PlanCostService? _planCost;   // null only in legacy test construction
+    private readonly SmartWeekService? _smartWeek; // supplies recentlyUsedRecipeIds (variety)
 
     public WeeklyPlannerService(MealSuggestionService meals, IngredientMappingService mapper,
-        SqliteConnectionFactory factory)
+        SqliteConnectionFactory factory, PlanCostService? planCost = null, SmartWeekService? smartWeek = null)
     {
         _meals = meals;
         _mapper = mapper;
         _factory = factory;
+        _planCost = planCost;
+        _smartWeek = smartWeek;
     }
 
-    public WeeklyPlan BuildWeeklyPlan(int numRecipes = 6, IEnumerable<string>? targetIngredients = null,
-        IReadOnlySet<int>? recentlyUsedRecipeIds = null, bool persistToShoppingList = false,
-        int? plannedStoreId = null, string? addedBy = null, bool mapIngredients = true)
-    {
-        var suggestions = _meals.SuggestMealsForWeek(
-            targetIngredients: targetIngredients, maxRecipes: numRecipes,
-            recentlyUsedRecipeIds: recentlyUsedRecipeIds);
+    public WeeklyPlan BuildWeeklyPlan(int numRecipes = 6) =>
+        FinishPlan(_meals.SuggestMealsForWeek(maxRecipes: numRecipes));
 
-        var plan = FinishPlan(suggestions, mapIngredients);
-        if (persistToShoppingList) PersistToShoppingList(plan, plannedStoreId, addedBy);
-        return plan;
-    }
+    // ---- V3 Smart Week build (Phase 3): quantity-aware, cap on the INCREMENTAL basis (grill Q8) ----
 
-    // Aggregate + (optionally) map/annotate — shared by the plain and budget-capped builders.
-    private WeeklyPlan FinishPlan(IReadOnlyList<SuggestedMeal> suggestions, bool mapIngredients)
+    // Candidate scores already include the protein/whole-food soft bonuses; the previous confirmed plan's
+    // recipes feed the variety score. With a cap: recipes priced below the 0.7 coverage bar are budget-
+    // ineligible (counted, disclosed — grill Q9); the pick is count-first greedy + score-improving swaps
+    // (the SelectUnderBudget pattern) over SOLO incremental costs. Solo costs are an additive
+    // approximation for the cap check — shared ingredients only make the real total CHEAPER, so the
+    // check never overshoots the cap; the returned estimate is the exact plan-level number with sharing.
+    // targetIngredients: Cook-This-Deal entry (V3 F2) — candidates are filtered to recipes actually using
+    // them (engine ranks by overlap); allergies/exclusions still apply before ranking.
+    public SmartWeekBuild BuildSmartWeek(int numRecipes = 6, int householdServings = 0, double? groceryCap = null,
+        IEnumerable<string>? targetIngredients = null)
     {
-        var planned = AggregateIngredients(suggestions);
-        if (mapIngredients)
+        if (_planCost is null)
+            throw new InvalidOperationException("BuildSmartWeek requires PlanCostService (DI-constructed).");
+
+        var recent = _smartWeek?.RecentRecipeIds();
+        var candidates = _meals.SuggestMealsForWeek(targetIngredients: targetIngredients,
+            maxRecipes: int.MaxValue, recentlyUsedRecipeIds: recent);
+
+        List<SuggestedMeal> picked;
+        int skippedOverBudget = 0, skippedLowCoverage = 0;
+        if (groceryCap is not { } cap)
         {
-            _mapper.InvalidateChoices(); // pick up items added since the last build
-            planned = planned.Select(ing =>
-            {
-                var res = _mapper.MapToItem(ing.Name);
-                return res.ItemId is not null
-                    ? ing with { ItemId = res.ItemId, CanonicalName = res.CanonicalName,
-                                 MatchConfidence = res.Confidence, MatchMethod = res.Method }
-                    : ing with { MatchConfidence = res.Confidence, MatchMethod = res.Method };
-            }).ToList();
-            _mapper.FlushLearnedAliases();
-            planned = AnnotateLikelyHave(planned);
+            picked = candidates.Take(numRecipes).ToList();
         }
-        return new WeeklyPlan(suggestions, planned);
+        else
+        {
+            var solo = candidates.ToDictionary(c => c,
+                c => _planCost.EstimatePlanCost([c.Recipe], householdServings));
+            var usable = candidates
+                .Where(c => solo[c].CoverageRatio >= PlanCostService.MinCoverageForBudget).ToList();
+            skippedLowCoverage = candidates.Count - usable.Count;
+
+            picked = new List<SuggestedMeal>();
+            var total = 0.0;
+            foreach (var c in usable.OrderBy(c => solo[c].IncrementalTotal).ThenByDescending(c => c.TotalScore))
+            {
+                if (picked.Count >= numRecipes) break;
+                if (total + solo[c].IncrementalTotal > cap) continue;
+                picked.Add(c);
+                total += solo[c].IncrementalTotal;
+            }
+            foreach (var cand in usable.Except(picked).OrderByDescending(c => c.TotalScore).ToList())
+                foreach (var worst in picked.Where(p => p.TotalScore < cand.TotalScore)
+                             .OrderBy(p => p.TotalScore).ToList())
+                {
+                    var newTotal = total - solo[worst].IncrementalTotal + solo[cand].IncrementalTotal;
+                    if (newTotal > cap) continue;
+                    picked[picked.IndexOf(worst)] = cand;
+                    total = newTotal;
+                    break;
+                }
+
+            // Budget only "rejected" leftovers when the CAP stopped us, not the requested meal count.
+            skippedOverBudget = picked.Count < numRecipes ? usable.Count - picked.Count : 0;
+            picked = picked.OrderByDescending(p => p.TotalScore).ToList();
+        }
+
+        var estimate = _planCost.EstimatePlanCost(picked.Select(p => p.Recipe).ToList(), householdServings);
+        var alternatives = candidates.Where(c => !picked.Contains(c)).Take(10).ToList();
+        return new SmartWeekBuild(picked, alternatives, estimate, skippedOverBudget, skippedLowCoverage);
+    }
+
+    // Re-price an explicit selection (after the user swaps/removes meals in the UI).
+    public PlanCostEstimate EstimateSelection(IReadOnlyList<Recipe> recipes, int householdServings = 0)
+    {
+        if (_planCost is null)
+            throw new InvalidOperationException("EstimateSelection requires PlanCostService (DI-constructed).");
+        return _planCost.EstimatePlanCost(recipes, householdServings);
+    }
+
+    // Aggregate + map/annotate — shared by the plain and budget-capped builders.
+    private WeeklyPlan FinishPlan(IReadOnlyList<SuggestedMeal> suggestions)
+    {
+        _mapper.InvalidateChoices(); // pick up items added since the last build
+        var planned = AggregateIngredients(suggestions).Select(ing =>
+        {
+            var res = _mapper.MapToItem(ing.Name);
+            return res.ItemId is not null
+                ? ing with { ItemId = res.ItemId, CanonicalName = res.CanonicalName,
+                             MatchConfidence = res.Confidence, MatchMethod = res.Method }
+                : ing with { MatchConfidence = res.Confidence, MatchMethod = res.Method };
+        }).ToList();
+        _mapper.FlushLearnedAliases();
+        return new WeeklyPlan(suggestions, AnnotateLikelyHave(planned));
     }
 
     // Below this fraction of priced ingredients, a cost estimate understates the real total badly enough
@@ -61,13 +122,11 @@ public sealed class WeeklyPlannerService
 
     // "N dinners around $cap": count-first selection over cost estimates. Recipes with no (or too-partial)
     // estimate are excluded and counted — a budget plan must never include a meal it can't price.
-    public BudgetedWeeklyPlan BuildWeeklyPlanUnderBudget(double budgetCap, int numRecipes = 6,
-        IReadOnlySet<int>? recentlyUsedRecipeIds = null, bool mapIngredients = true)
+    public BudgetedWeeklyPlan BuildWeeklyPlanUnderBudget(double budgetCap, int numRecipes = 6)
     {
-        var candidates = _meals.SuggestMealsForWeek(
-            maxRecipes: int.MaxValue, recentlyUsedRecipeIds: recentlyUsedRecipeIds);
+        var candidates = _meals.SuggestMealsForWeek(maxRecipes: int.MaxValue);
         var (picked, over, noCost, total) = SelectUnderBudget(candidates, budgetCap, numRecipes);
-        var plan = FinishPlan(picked, mapIngredients);
+        var plan = FinishPlan(picked);
         var avgKnown = picked.Count > 0 ? picked.Average(p => p.CostKnownRatio) : 0.0;
         return new BudgetedWeeklyPlan(plan, budgetCap, total, over, noCost, avgKnown);
     }
@@ -119,10 +178,13 @@ public sealed class WeeklyPlannerService
 
     // Public so the UI can persist the exact plan the user reviewed, rather than rebuilding it at click time
     // (a rebuild re-reads _numRecipes + live DB/deal state and can diverge from what was shown).
-    public void PersistToShoppingList(WeeklyPlan plan, int? plannedStoreId = null, string? addedBy = null)
+    public void PersistToShoppingList(WeeklyPlan plan, string? addedBy = null)
     {
         var by = string.IsNullOrWhiteSpace(addedBy) ? null : addedBy.Trim();
-        var rows = plan.PlannedIngredients.Select(ing =>
+
+        using var conn = _factory.Open();
+        using var tx = conn.BeginTransaction();
+        foreach (var ing in plan.PlannedIngredients)
         {
             var notes = new List<string>();
             if (ing.RecipeNames.Count > 0) notes.Add("Used in: " + string.Join(", ", ing.RecipeNames));
@@ -132,21 +194,10 @@ public sealed class WeeklyPlannerService
                 var label = ing.CanonicalName ?? $"item_id={ing.ItemId}";
                 notes.Add($"Mapped: {label} ({ing.MatchConfidence.Value.ToString("0.00", CultureInfo.InvariantCulture)}, {ing.MatchMethod})");
             }
-            return (
-                DisplayName: (ing.Name ?? "").Trim(),
-                Quantity: Math.Max(1.0, ing.ApproximateCount),
-                Unit: "each",
-                Category: "",
-                Notes: notes.Count > 0 ? string.Join(" | ", notes) : "",
-                AddedBy: by,
-                AddedByMemberId: (int?)null,
-                PlannedStoreId: plannedStoreId,
-                ItemId: ing.ItemId);
-        }).ToList();
-
-        using var conn = _factory.Open();
-        using var tx = conn.BeginTransaction();
-        ShoppingListRepo.BulkAddItems(conn, rows, tx);
+            ShoppingListRepo.AddItem(conn, (ing.Name ?? "").Trim(), Math.Max(1.0, ing.ApproximateCount),
+                unit: "each", notes: notes.Count > 0 ? string.Join(" | ", notes) : "",
+                addedBy: by, itemId: ing.ItemId, tx: tx);
+        }
         tx.Commit();
     }
 
@@ -163,7 +214,7 @@ public sealed class WeeklyPlannerService
         var lastMap = PricesRepo.GetLastReceiptPurchaseBatch(conn, ids, PriceDropAlertService.UsualLookbackDays);
         var cadence = PricesRepo.GetPurchaseCadenceBatch(conn, ids, PriceDropAlertService.UsualLookbackDays);
 
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var today = DateOnly.FromDateTime(DateTime.Now); // local calendar date (V3 local-date convention)
         return planned.Select(p =>
         {
             if (p.ItemId is not { } id) return p;
