@@ -53,7 +53,7 @@ on-device and hardware work, not code:
   features have nothing to work with until there is real price history behind them.
 - iOS needs a Mac with Xcode to build. I want to get to it, but it's parked until I have the hardware.
 
-The full list of what's left lives in `OPEN_ITEMS_0721.md`.
+The detailed tracker for the rest is kept outside the repo, as local working notes.
 
 ## Stack
 
@@ -69,12 +69,11 @@ and this whole app is about cents adding up, so decimals go end to end.
 
 ## Layout
 
-The repo root holds the docs and planning. The C# solution lives in `Grocery_Sense/`.
+The C# solution lives in `Grocery_Sense/`.
 
 ```
-Grocery_Sense_Main/            # repo root (docs and planning live here)
+Grocery_Sense_Main/            # repo root
   README.md
-  reference-python/            # the old Python version, kept read-only as the port spec
   Grocery_Sense/               # the C# solution
     GrocerySense.Data/         # SQLite, schema/migrations, repos, domain records
     GrocerySense.Integrations/ # Azure OCR + flyer clients, Flipp provider
@@ -105,20 +104,17 @@ dotnet build Grocery_Sense/GrocerySense.App/GrocerySense.App.csproj -f net10.0-a
 dotnet build Grocery_Sense/GrocerySense.App/GrocerySense.App.csproj -f net10.0-windows10.0.19041.0   # dev harness only, not shipped
 ```
 
-Don't run `dotnet build GrocerySense.sln` on Windows. It tries every platform head, and the iOS and
-Mac Catalyst heads can't build without a Mac. Build one head at a time, as above.
+`dotnet build GrocerySense.sln` works on Windows — the iOS and Mac Catalyst heads are only enumerated
+on macOS, so a non-Mac host no longer tries to resolve workload packs it can't have. Building one head
+at a time, as above, is still the faster loop.
 
 ## Docs
 
-- `OPEN_ITEMS_0721.md` — the live list of everything still unfinished. Start here.
-- `V2_FOLLOWUPS.md` — known limitations and the bug-fixing landmines. §4 is required reading before
-  you touch the merge, backfill, export, or alert code.
-- `V2_PLAN.md` and `IMPLEMENTATION_NOTES.md` — the feature plan and the running decision log.
-- `SECURITY_REVIEW_FUTURE_WORK.md` — standing security notes for a future public release.
-- `PORTING.md` and `CONTRACT_AUDIT.md` — the original port playbook and ledger. The status boxes are
-  frozen mid-port, but the conventions in them still hold.
-- `reference-python/` — the retired Python original, kept as a read-only reference.
 - `Grocery_Sense/CLAUDE.md` — conventions for working inside the C# solution.
+
+The planning material (feature plans, decision log, brainstorms, follow-up trackers) and the retired
+Python original are kept as local working notes and deliberately aren't tracked here — they're a
+running scratchpad, not documentation of the shipped code.
 
 ## Azure credentials
 

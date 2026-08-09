@@ -9,6 +9,8 @@ the Windows head is a dev-only harness, not a shipping target.** v1 + v2 feature
 release is blocked on user-side hand-offs (Android toolchain, keystore) — current status: `../V2_FOLLOWUPS.md`.
 
 ## Docs (one level up — code repo is `Grocery_Sense/`, planning lives in `Grocery_Sense_Main/`)
+**These are untracked local working notes, not in git.** A fresh clone won't have them; on the dev
+machine they're the source of truth. If one is missing, say so — don't reconstruct it from the code.
 - `../V2_FOLLOWUPS.md` — what's left + known gaps; **§4 bug-fixing landmines — read before touching merge/backfill/export/alert code.**
 - `../V2_PLAN.md` (v2 phases + decisions) · `../IMPLEMENTATION_NOTES.md` (decision log) · `../brainstorms/` (scope rationale).
 - `../PORTING.md`, `../CONTRACT_AUDIT.md` — historical v1 playbook/ledger; status boxes stale, conventions still binding.
