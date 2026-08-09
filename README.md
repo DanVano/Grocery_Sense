@@ -1,5 +1,8 @@
 # Grocery Sense
 
+[![CI](https://github.com/DanVano/Grocery_Sense/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DanVano/Grocery_Sense/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Grocery Sense is a receipt-scanning grocery app for Android and iOS. You scan your receipts, it reads
 the prices, and over time it learns what you normally pay. From there it builds a shopping list,
 catches real flyer deals, plans a trip across a few stores, tracks a budget, and plans meals around
