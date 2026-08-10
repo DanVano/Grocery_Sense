@@ -58,7 +58,7 @@ public sealed class BudgetServiceTests : TempDirTestBase
     // Projected month-end spend = current pace held to the end of the month.
     private static decimal ExpectedProjection(decimal spent)
     {
-        var now = DateTime.UtcNow;
+        var now = DateTime.Now; // LOCAL — BudgetService projects off the local clock (V3 date convention)
         return decimal.Round(spent / now.Day * DateTime.DaysInMonth(now.Year, now.Month), 2);
     }
 
@@ -119,8 +119,8 @@ public sealed class BudgetServiceTests : TempDirTestBase
     {
         using var db = new TempDb();
         var store = StoresRepo.CreateStore(db.Conn, "Loblaws").Id;
-        var now = DateTime.UtcNow;
-        AddReceiptOn(db.Conn, store, 120m, MonthDate(now));            // this month
+        var now = DateTime.Now;
+        AddReceiptOn(db.Conn, store, 120m, MonthDate(now));          // this month
         AddReceiptOn(db.Conn, store, 100m, MonthDate(now.AddYears(-1))); // same month last year
 
         var config = new ConfigStore(_dir);
@@ -141,7 +141,7 @@ public sealed class BudgetServiceTests : TempDirTestBase
     {
         using var db = new TempDb();
         var store = StoresRepo.CreateStore(db.Conn, "Loblaws").Id;
-        AddReceiptOn(db.Conn, store, 120m, MonthDate(DateTime.UtcNow)); // this month only
+        AddReceiptOn(db.Conn, store, 120m, MonthDate(DateTime.Now)); // this month only
 
         var ctx = new BudgetService(new ConfigStore(_dir), db.Factory).GetInflationContext();
 
@@ -155,7 +155,7 @@ public sealed class BudgetServiceTests : TempDirTestBase
     {
         using var db = new TempDb();
         var store = StoresRepo.CreateStore(db.Conn, "Loblaws").Id;
-        AddReceiptOn(db.Conn, store, 100m, MonthDate(DateTime.UtcNow.AddYears(-1))); // prior year only
+        AddReceiptOn(db.Conn, store, 100m, MonthDate(DateTime.Now.AddYears(-1))); // prior year only
 
         var ctx = new BudgetService(new ConfigStore(_dir), db.Factory).GetInflationContext();
 
