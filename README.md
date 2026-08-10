@@ -78,17 +78,13 @@ this whole app is about cents adding up, so decimal goes end to end.
 
 ## Layout
 
-The C# solution lives in `Grocery_Sense/`.
-
 ```
-Grocery_Sense_Main/            # repo root
-  README.md
-  Grocery_Sense/               # the C# solution
-    GrocerySense.Data/         # SQLite, schema/migrations, repos, domain records
-    GrocerySense.Integrations/ # Azure OCR + flyer clients, Flipp provider
-    GrocerySense.Core/         # services: price math, planning, ingest, config, recipes
-    GrocerySense.App/          # MAUI Blazor UI + dependency-injection setup
-    GrocerySense.Tests/        # xUnit tests
+GrocerySense.sln
+GrocerySense.Data/         # SQLite, schema/migrations, repos, domain records
+GrocerySense.Integrations/ # Azure OCR + flyer clients, Flipp provider
+GrocerySense.Core/         # services: price math, planning, ingest, config, recipes
+GrocerySense.App/          # MAUI Blazor UI + dependency-injection setup
+GrocerySense.Tests/        # xUnit tests
 ```
 
 Dependencies point one way. `Data` depends on nothing, `Core` depends on `Data`, `Integrations`
@@ -101,15 +97,15 @@ stays dependency-free while Core can still use those types.
 The class libraries and tests build without any MAUI workloads:
 
 ```powershell
-dotnet test Grocery_Sense/GrocerySense.Tests/GrocerySense.Tests.csproj
+dotnet test GrocerySense.Tests
 ```
 
 To build the app you need the MAUI workloads installed (`dotnet workload restore
-Grocery_Sense/GrocerySense.sln`, run elevated). Then build one head at a time:
+GrocerySense.sln`, run elevated). Then build one head at a time:
 
 ```powershell
-dotnet build Grocery_Sense/GrocerySense.App/GrocerySense.App.csproj -f net10.0-android
-dotnet build Grocery_Sense/GrocerySense.App/GrocerySense.App.csproj -f net10.0-windows10.0.19041.0   # dev harness only, not shipped
+dotnet build GrocerySense.App -f net10.0-android
+dotnet build GrocerySense.App -f net10.0-windows10.0.19041.0   # dev harness only, not shipped
 ```
 
 `dotnet build GrocerySense.sln` works on Windows. The iOS and Mac Catalyst heads are enumerated only
@@ -121,7 +117,7 @@ compile that folder, so it can be green while Android-only source is broken.
 
 ## Docs
 
-- `Grocery_Sense/CLAUDE.md` covers conventions for working inside the C# solution.
+- `CLAUDE.md` covers conventions for working inside the C# solution.
 
 The planning material (feature plans, decision log, brainstorms, follow-up trackers) is kept as local
 working notes and deliberately isn't tracked here. It's a running scratchpad, not documentation of the

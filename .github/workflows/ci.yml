@@ -33,7 +33,7 @@ jobs:
           global-json-file: global.json
       # Unpiped on purpose (V2_FOLLOWUPS §4.4): piping through tail/head swallows the exit code.
       - name: Run tests
-        run: dotnet test Grocery_Sense/GrocerySense.Tests
+        run: dotnet test GrocerySense.Tests
 
   # The first run (2026-08-01) FAILED here and the fix is already in: the App used to declare
   # TargetFrameworks = android;ios;maccatalyst unconditionally, so this Linux runner tried to resolve
@@ -54,9 +54,9 @@ jobs:
           distribution: temurin
           java-version: '17'
       - name: Install the workloads this project declares
-        run: dotnet workload restore Grocery_Sense/GrocerySense.App/GrocerySense.App.csproj
+        run: dotnet workload restore GrocerySense.App/GrocerySense.App.csproj
       - name: Unsigned Android Release compile
-        run: dotnet build Grocery_Sense/GrocerySense.App -f net10.0-android -c Release
+        run: dotnet build GrocerySense.App -f net10.0-android -c Release
 
   secret-scan:
     runs-on: ubuntu-latest
